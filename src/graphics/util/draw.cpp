@@ -142,12 +142,14 @@ float GetFloat24AbsolutePolygonOffsetNdcZ(const RegisterFile& regs,
   float polygon_offset_scale, polygon_offset;
   GetPreferredFacePolygonOffset(regs, IsPrimitivePolygonal(regs), polygon_offset_scale,
                                 polygon_offset);
-  // Host NDC Z [0, 1] maps to [z_min, z_max] (swapped and flipped through
-  // ndc_scale / ndc_offset if the guest range is reversed, so the host depth
-  // still increases with the guest depth). With host render targets, the guest
-  // [0, 1] float24 range is stored as [0, 0.5] (full_float24_in_0_to_1).
-  float host_z_range = std::abs(viewport_info.z_max - viewport_info.z_min);
-  if (!(host_z_range > 0.0f)) {
+  // Host NDC Z [0, 1] maps to [z_min, z_max]. Direct3D 12 needs z_min <= z_max,
+  // so a reversed guest range is swapped and flipped through ndc_scale /
+  // ndc_offset there, but Vulkan keeps it reversed (allow_reverse_z_ranges), and
+  // then the host depth decreases as the NDC Z increases - so the signed range
+  // is used. With host render targets, the guest [0, 1] float24 range is stored
+  // as [0, 0.5] (full_float24_in_0_to_1).
+  float host_z_range = viewport_info.z_max - viewport_info.z_min;
+  if (host_z_range == 0.0f || std::isnan(host_z_range)) {
     return 0.0f;
   }
   return polygon_offset * 0.5f / host_z_range;
