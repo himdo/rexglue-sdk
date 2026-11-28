@@ -2508,6 +2508,13 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   uint32_t normalized_color_mask =
       pixel_shader ? draw_util::GetNormalizedColorMask(regs, pixel_shader->writes_color_targets())
                    : 0;
+  // A Direct3D 9 clear drawn through a 4x view of EDRAM: applied straight to
+  // the render targets holding that memory, without the draw.
+  if (render_target_cache_->TryForwardClearThrough4xView(*memory_, *vertex_shader, pixel_shader,
+                                                         normalized_depth_control,
+                                                         normalized_color_mask)) {
+    return true;
+  }
   render_target_cache_->SetDepthOverwrittenByNextUpdate(
       fable2::ShouldSkipDepthTransfers(regs, *memory_, *vertex_shader));
   {

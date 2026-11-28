@@ -45,6 +45,21 @@ REXCVAR_DEFINE_BOOL(shared_memory_skip_unchanged_uploads, true, "GPU",
                     "hash of what was last uploaded and skip the copy for unchanged pages (and "
                     "the reload of textures whose pages are all unchanged; Direct3D 12 and "
                     "Vulkan)");
+REXCVAR_DEFINE_BOOL(edram_forward_4x_clears, true, "GPU",
+                    "Apply Direct3D 9 clears, which Xbox 360 games draw through a 4x "
+                    "multisampled view of the surface's EDRAM memory, straight to the host "
+                    "render target that holds that memory, instead of drawing them to a render "
+                    "target for the view and copying the result back (Fable II: about 75 "
+                    "copies per frame; Direct3D 12 and Vulkan)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(edram_skip_layout_mismatch_transfers, true, "GPU",
+                    "Don't copy EDRAM contents between two host render targets that lay the "
+                    "same EDRAM memory out differently (different pitch, sample count or bytes "
+                    "per pixel): the pixels would arrive scrambled, so a game can only be "
+                    "reusing the memory, not the picture. Each render target then keeps its own "
+                    "previous contents instead. Copies to and from 4x multisampled views, which "
+                    "Direct3D 9 uses for clearing, are kept (Direct3D 12 and Vulkan)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 bool IsGpuDebugMarkersEnabled() {
   static bool cached = false;

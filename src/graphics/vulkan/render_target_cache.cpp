@@ -50,14 +50,6 @@ REXCVAR_DEFINE_BOOL(edram_merge_tiles, true, "GPU/Vulkan",
                     "tile's (Fable II: about 850 of 5,000 draws per frame)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
-REXCVAR_DEFINE_BOOL(edram_forward_4x_clears, true, "GPU/Vulkan",
-                    "Apply Direct3D 9 clears, which Xbox 360 games draw through a 4x "
-                    "multisampled view of the surface's EDRAM memory, straight to the host "
-                    "render target that holds that memory, instead of drawing them to a render "
-                    "target for the view and copying the result back (Fable II: about 75 "
-                    "copies per frame)")
-    .lifecycle(rex::cvar::Lifecycle::kHotReload);
-
 REXCVAR_DEFINE_BOOL(resolve_direct_hdr_depth, true, "GPU/Vulkan",
                     "With resolve_direct_to_texture, also resolve 2:10:10:10 float color "
                     "(Fable II's HDR scene, both tiles) and float24 depth straight into the "
@@ -66,15 +58,6 @@ REXCVAR_DEFINE_BOOL(resolve_direct_hdr_depth, true, "GPU/Vulkan",
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DECLARE(int32_t, resolve_direct_to_texture);
 REXCVAR_DECLARE(int32_t, resolve_direct_skip_memory);
-
-REXCVAR_DEFINE_BOOL(edram_skip_layout_mismatch_transfers, true, "GPU/Vulkan",
-                    "Don't copy EDRAM contents between two host render targets that lay the "
-                    "same EDRAM memory out differently (different pitch, sample count or bytes "
-                    "per pixel): the pixels would arrive scrambled, so a game can only be "
-                    "reusing the memory, not the picture. Each render target then keeps its own "
-                    "previous contents instead. Copies to and from 4x multisampled views, which "
-                    "Direct3D 9 uses for clearing, are kept")
-    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(skip_color_overwrite_transfers, false, "GPU/Vulkan",
                     "Don't copy the previous EDRAM contents into a color render target when "
