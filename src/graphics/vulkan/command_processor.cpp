@@ -105,13 +105,6 @@ REXCVAR_DEFINE_BOOL(edram_merge_tiles_early, true, "GPU/Vulkan",
                     "samplers), so dropped draws cost almost nothing")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
-REXCVAR_DEFINE_BOOL(memexport_skip_cpu_computed, true, "GPU/Vulkan",
-                    "Don't run memexport-only draws whose whole output the CPU has already "
-                    "written to guest memory (Fable II's terrain tessellation and skinning "
-                    "with terrain_tess_cpu / skinning_cpu); the draws reading that output "
-                    "upload it from guest memory instead")
-    .lifecycle(rex::cvar::Lifecycle::kHotReload);
-
 REXCVAR_DEFINE_BOOL(vulkan_async_skip_incomplete_frames, true, "GPU/Vulkan",
                     "When async shader compilation is enabled, skip presenting frames that "
                     "used placeholder pipelines to avoid visible flashing")

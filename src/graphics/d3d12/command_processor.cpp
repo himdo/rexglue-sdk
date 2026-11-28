@@ -25,6 +25,7 @@
 #include <rex/graphics/d3d12/graphics_system.h>
 #include <rex/graphics/d3d12/shader.h>
 #include <rex/graphics/flags.h>
+#include <rex/graphics/frame_events.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/xenos.h>
@@ -2399,15 +2400,45 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   }
   pipeline_cache_->AnalyzeShaderUcode(*vertex_shader);
   // These memexport shaders only read data the CPU wrote, so the CPU can give the
-  // guest their output directly. The draw still runs, only the wait to read the
-  // result back is skipped.
-  const bool memexport_computed_on_cpu =
-      fable2::ComputeMemexportOnCpu(*register_file_, *memory_, *vertex_shader);
+  // guest their output directly. The wait to read the result back is skipped,
+  // and the draw itself too if that's all it does (memexport_skip_cpu_computed,
+  // below).
+  uint32_t memexport_cpu_start = 0, memexport_cpu_length = 0;
+  const bool memexport_computed_on_cpu = fable2::ComputeMemexportOnCpu(
+      *register_file_, *memory_, *vertex_shader, &memexport_cpu_start, &memexport_cpu_length);
   bool memexport_used_vertex = vertex_shader->memexport_eM_written() != 0;
 
   // Pixel shader analysis.
   bool primitive_polygonal = draw_util::IsPrimitivePolygonal(regs);
   bool is_rasterization_done = draw_util::IsRasterizationPotentiallyDone(regs, primitive_polygonal);
+  // A memexport-only draw whose whole output the CPU has written: running it
+  // would only write the same bytes again. The CPU wrote through the physical
+  // mapping, which doesn't trigger the write watches, so the GPU's copy of the
+  // range is invalidated here instead; the draws that read the output upload
+  // the CPU's result.
+  if (memexport_computed_on_cpu && !is_rasterization_done && memexport_cpu_length &&
+      memexport_used_vertex && REXCVAR_GET(memexport_skip_cpu_computed)) {
+    memexport_ranges_.clear();
+    draw_util::AddMemExportRanges(regs, *vertex_shader, memexport_ranges_);
+    const uint64_t cpu_end = uint64_t(memexport_cpu_start) + memexport_cpu_length;
+    bool covered = !memexport_ranges_.empty();
+    for (const draw_util::MemExportRange& range : memexport_ranges_) {
+      const uint64_t start = uint64_t(range.base_address_dwords) << 2;
+      if (start < memexport_cpu_start || start + range.size_bytes > cpu_end) {
+        covered = false;
+        break;
+      }
+    }
+    memexport_ranges_.clear();
+    if (covered) {
+      shared_memory_->MemoryInvalidationCallback(memexport_cpu_start, memexport_cpu_length, true);
+      CountFrameEvent(g_frame_events.memexport_draws_skipped);
+      return true;
+    }
+  }
+  if (memexport_computed_on_cpu) {
+    CountFrameEvent(g_frame_events.memexport_draws_cpu_kept);
+  }
   if (surface_pitch_is_zero && is_rasterization_done) {
     // Doesn't actually draw.
     // Unlikely that zero would even really be legal though.

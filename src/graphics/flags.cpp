@@ -33,6 +33,19 @@ REXCVAR_DEFINE_BOOL(gpu_debug_markers, false, "GPU",
                     "like PIX and RenderDoc. Automatically enabled when "
                     "RenderDoc is detected.");
 
+// Used by both the Direct3D 12 and the Vulkan backend.
+REXCVAR_DEFINE_BOOL(memexport_skip_cpu_computed, true, "GPU",
+                    "Don't run memexport-only draws whose whole output the CPU has already "
+                    "written to guest memory (Fable II's terrain tessellation and skinning "
+                    "with terrain_tess_cpu / skinning_cpu); the draws reading that output "
+                    "upload it from guest memory instead (Direct3D 12 and Vulkan)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(shared_memory_skip_unchanged_uploads, true, "GPU",
+                    "When guest memory is uploaded to the GPU again, compare each page with a "
+                    "hash of what was last uploaded and skip the copy for unchanged pages (and "
+                    "the reload of textures whose pages are all unchanged; Direct3D 12 and "
+                    "Vulkan)");
+
 bool IsGpuDebugMarkersEnabled() {
   static bool cached = false;
   static bool result = false;
