@@ -25,6 +25,13 @@ REXCVAR_DEFINE_BOOL(depth_float24_absolute_polygon_offset, false, "GPU",
                     "constant depth bias, which shrinks with the depth value (too little bias "
                     "near 0, such as on the far side of reversed shadow maps)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(pixel_shader_constant_overrides, "", "GPU",
+                      "Per-shader float constant overrides, applied when the pixel shader's "
+                      "constant buffer is built (the guest registers and the translated shader "
+                      "are unchanged). Format: HASH:c47.z*rsx,c77.x*0.5;HASH2:c3.w=1 - "
+                      "HASH = guest pixel shader ucode hash (hex), '*' multiplies, '=' sets, "
+                      "factor is a number or rsx/rsy (draw resolution scale).")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(depth_transfer_not_equal_test, true, "GPU",
                     "Use not-equal test for depth transfer");
 REXCVAR_DEFINE_BOOL(gamma_render_target_as_unorm16, true, "GPU",

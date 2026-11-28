@@ -53,6 +53,9 @@ REXCVAR_DECLARE(bool, snorm16_render_target_full_range);
 REXCVAR_DECLARE(bool, mrt_edram_used_range_clamp_to_min);
 REXCVAR_DECLARE(bool, direct_host_resolve);
 
+// GPU Enhancements
+REXCVAR_DECLARE(std::string, pixel_shader_constant_overrides);
+
 // GPU Textures
 REXCVAR_DECLARE(bool, gpu_allow_invalid_fetch_constants);
 REXCVAR_DECLARE(bool, gpu_3d_to_2d_texture);
@@ -114,5 +117,8 @@ REXCVAR_DECLARE(std::string, render_target_path_d3d12);
 REXCVAR_DECLARE(bool, d3d12_readback_memexport);
 REXCVAR_DECLARE(bool, d3d12_readback_resolve);
 #endif  // REX_HAS_D3D12
+
+// HDR output path (pipeline/render_target/cache.cpp)
+REXCVAR_DECLARE(bool, hdr_output);
 
 #define XE_GPU_FINE_GRAINED_DRAW_SCOPES 1
