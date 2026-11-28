@@ -71,6 +71,26 @@ REXCVAR_DEFINE_INT32(frame_limit, 0, "GPU",
     .range(0, 240)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(frame_limit_vblank_sync, false, "GPU",
+                    "Pace frame_limit swaps to the display's real vertical blank instead of a "
+                    "software clock, so they stay phase-locked to the monitor refresh (no "
+                    "periodic doubled or skipped frames from clock drift). Windows only; use "
+                    "with frame_limit = the monitor refresh rate (or half of it).")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(frame_limit_vblank_offset_ms, 0, "GPU",
+                     "With frame_limit_vblank_sync: release each swap this many milliseconds "
+                     "after the vblank instead of right on it.")
+    .range(0, 16)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+// Read by VdSwap in the kernel through the cvar registry.
+REXCVAR_DEFINE_BOOL(frame_limit_at_vdswap, false, "GPU",
+                    "Apply frame_limit (and frame_limit_vblank_sync) on the game thread in "
+                    "VdSwap instead of on the GPU command thread, so the game doesn't run "
+                    "frames ahead of the emulated GPU: less input latency.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_INT32(wait_reg_mem_poll_us, 200, "GPU",
                      "Longest sleep, in microseconds, between polls while a WAIT_REG_MEM "
                      "packet waits with vsync on. The guest's wait hint is whole "
@@ -1955,7 +1975,11 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
 
   {
     REX_FRAME_ZONE(kLimiter);
-    frame_limiter_.Pace(REXCVAR_GET(frame_limit));
+    // With frame_limit_at_vdswap the game thread is paced in VdSwap instead.
+    if (!REXCVAR_GET(frame_limit_at_vdswap)) {
+      frame_limiter_.Pace(REXCVAR_GET(frame_limit), REXCVAR_GET(frame_limit_vblank_sync),
+                          REXCVAR_GET(frame_limit_vblank_offset_ms));
+    }
   }
   LogGuestFrameTiming();
 
