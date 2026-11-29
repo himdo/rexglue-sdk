@@ -50,13 +50,6 @@ REXCVAR_DEFINE_BOOL(edram_merge_tiles, true, "GPU/Vulkan",
                     "tile's (Fable II: about 850 of 5,000 draws per frame)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
-REXCVAR_DEFINE_BOOL(resolve_direct_hdr_depth, true, "GPU/Vulkan",
-                    "With resolve_direct_to_texture, also resolve 2:10:10:10 float color "
-                    "(Fable II's HDR scene, both tiles) and float24 depth straight into the "
-                    "textures made of the destination, through a compute shader that converts "
-                    "them as the path through memory does")
-    .lifecycle(rex::cvar::Lifecycle::kHotReload);
-
 REXCVAR_DEFINE_BOOL(skip_color_overwrite_transfers, false, "GPU/Vulkan",
                     "Don't copy the previous EDRAM contents into a color render target when "
                     "the draw that needs it is a single rectangle writing every pixel of the "

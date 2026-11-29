@@ -63,6 +63,12 @@ REXCVAR_DEFINE_INT32(resolve_direct_skip_memory, 2, "GPU",
                      "would reload what the memory held before)")
     .range(0, 2)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(resolve_direct_hdr_depth, true, "GPU",
+                    "With resolve_direct_to_texture, also resolve 2:10:10:10 float color "
+                    "(Fable II's HDR scene, both tiles) and float24 depth straight into the "
+                    "textures made of the destination, through a compute shader that converts "
+                    "them as the path through memory does")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(gpu_debug_markers, false, "GPU",
                     "Insert debug markers into GPU command streams for tools "
                     "like PIX and RenderDoc. Automatically enabled when "

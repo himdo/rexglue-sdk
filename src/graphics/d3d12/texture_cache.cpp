@@ -2289,6 +2289,10 @@ bool D3D12TextureCache::IsDirectResolveFormat(xenos::TextureFormat format) {
     // Copied from render targets of the same host format.
     case xenos::TextureFormat::k_8_8_8_8:
     case xenos::TextureFormat::k_2_10_10_10:
+    // Written by the render target cache's conversion shader, then copied
+    // (resolve_direct_hdr_depth).
+    case xenos::TextureFormat::k_16_16_16_16_FLOAT:
+    case xenos::TextureFormat::k_24_8_FLOAT:
       return true;
     default:
       return false;
@@ -2339,8 +2343,16 @@ bool D3D12TextureCache::PrepareDirectResolve(const draw_util::ResolveInfo& resol
     case xenos::ColorFormat::k_2_10_10_10:
       texture_format = xenos::TextureFormat::k_2_10_10_10;
       break;
+    case xenos::ColorFormat::k_16_16_16_16_FLOAT:
+      texture_format = xenos::TextureFormat::k_16_16_16_16_FLOAT;
+      break;
     default:
-      return false;
+      // Depth resolves store their (unnamed in ColorFormat) depth format.
+      if (uint32_t(dest_info.copy_dest_format) != uint32_t(xenos::TextureFormat::k_24_8_FLOAT)) {
+        return false;
+      }
+      texture_format = xenos::TextureFormat::k_24_8_FLOAT;
+      break;
   }
   if (!IsDirectResolveFormat(texture_format) || dest_info.copy_dest_exp_bias ||
       dest_info.copy_dest_array || (resolve_info.copy_dest_base & 0xFFF)) {

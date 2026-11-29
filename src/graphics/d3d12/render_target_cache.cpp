@@ -63,6 +63,10 @@ namespace shaders {
 #include "../shaders/bytecode/d3d12_5_1/resolve_clear_32bpp_scaled_cs.h"
 #include "../shaders/bytecode/d3d12_5_1/resolve_clear_64bpp_cs.h"
 #include "../shaders/bytecode/d3d12_5_1/resolve_clear_64bpp_scaled_cs.h"
+#include "../shaders/bytecode/d3d12_5_1/resolve_direct_convert_depth_cs.h"
+#include "../shaders/bytecode/d3d12_5_1/resolve_direct_convert_depth_msaa_cs.h"
+#include "../shaders/bytecode/d3d12_5_1/resolve_direct_convert_hdr_cs.h"
+#include "../shaders/bytecode/d3d12_5_1/resolve_direct_convert_hdr_msaa_cs.h"
 #include "../shaders/bytecode/d3d12_5_1/resolve_fast_32bpp_1x2xmsaa_cs.h"
 #include "../shaders/bytecode/d3d12_5_1/resolve_fast_32bpp_1x2xmsaa_scaled_cs.h"
 #include "../shaders/bytecode/d3d12_5_1/resolve_fast_32bpp_4xmsaa_cs.h"
@@ -82,6 +86,19 @@ namespace shaders {
 #include "../shaders/bytecode/d3d12_5_1/resolve_full_8bpp_cs.h"
 #include "../shaders/bytecode/d3d12_5_1/resolve_full_8bpp_scaled_cs.h"
 }  // namespace shaders
+
+namespace {
+
+// Root constants of resolve_direct_convert_cs.
+struct DirectConvertConstants {
+  int32_t source_offset[2];
+  uint32_t size[2];
+  int32_t sample_0;
+  int32_t sample_1;
+  uint32_t round_depth;
+};
+
+}  // namespace
 
 const D3D12RenderTargetCache::ResolveCopyShaderCode
     D3D12RenderTargetCache::kResolveCopyShaders[size_t(
@@ -572,6 +589,80 @@ bool D3D12RenderTargetCache::Initialize() {
     host_depth_store_pipelines_[size_t(xenos::MsaaSamples::k4X)]->SetName(
         L"Host Depth Store 4xMSAA");
 
+    // Direct resolve conversion (resolve_direct_hdr_depth), optional - direct
+    // resolves needing it aren't done if creation fails.
+    {
+      std::array<D3D12_ROOT_PARAMETER, 3> direct_convert_root_parameters;
+      // Parameter 0 is constants.
+      direct_convert_root_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+      direct_convert_root_parameters[0].Constants.ShaderRegister = 0;
+      direct_convert_root_parameters[0].Constants.RegisterSpace = 0;
+      direct_convert_root_parameters[0].Constants.Num32BitValues =
+          sizeof(DirectConvertConstants) / sizeof(uint32_t);
+      direct_convert_root_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+      // Parameter 1 is the source (render target).
+      D3D12_DESCRIPTOR_RANGE direct_convert_source_range;
+      direct_convert_source_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+      direct_convert_source_range.NumDescriptors = 1;
+      direct_convert_source_range.BaseShaderRegister = 0;
+      direct_convert_source_range.RegisterSpace = 0;
+      direct_convert_source_range.OffsetInDescriptorsFromTableStart = 0;
+      direct_convert_root_parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+      direct_convert_root_parameters[1].DescriptorTable.NumDescriptorRanges = 1;
+      direct_convert_root_parameters[1].DescriptorTable.pDescriptorRanges =
+          &direct_convert_source_range;
+      direct_convert_root_parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+      // Parameter 2 is the destination (scratch texture).
+      D3D12_DESCRIPTOR_RANGE direct_convert_dest_range;
+      direct_convert_dest_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+      direct_convert_dest_range.NumDescriptors = 1;
+      direct_convert_dest_range.BaseShaderRegister = 0;
+      direct_convert_dest_range.RegisterSpace = 0;
+      direct_convert_dest_range.OffsetInDescriptorsFromTableStart = 0;
+      direct_convert_root_parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+      direct_convert_root_parameters[2].DescriptorTable.NumDescriptorRanges = 1;
+      direct_convert_root_parameters[2].DescriptorTable.pDescriptorRanges =
+          &direct_convert_dest_range;
+      direct_convert_root_parameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+      D3D12_ROOT_SIGNATURE_DESC direct_convert_root_desc;
+      direct_convert_root_desc.NumParameters = UINT(direct_convert_root_parameters.size());
+      direct_convert_root_desc.pParameters = direct_convert_root_parameters.data();
+      direct_convert_root_desc.NumStaticSamplers = 0;
+      direct_convert_root_desc.pStaticSamplers = nullptr;
+      direct_convert_root_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+      direct_convert_root_signature_ =
+          ui::d3d12::util::CreateRootSignature(provider, direct_convert_root_desc);
+      if (direct_convert_root_signature_) {
+        struct {
+          const void* code;
+          size_t size;
+        } direct_convert_shaders[2][2] = {
+            {{shaders::resolve_direct_convert_hdr_cs,
+              sizeof(shaders::resolve_direct_convert_hdr_cs)},
+             {shaders::resolve_direct_convert_hdr_msaa_cs,
+              sizeof(shaders::resolve_direct_convert_hdr_msaa_cs)}},
+            {{shaders::resolve_direct_convert_depth_cs,
+              sizeof(shaders::resolve_direct_convert_depth_cs)},
+             {shaders::resolve_direct_convert_depth_msaa_cs,
+              sizeof(shaders::resolve_direct_convert_depth_msaa_cs)}}};
+        for (uint32_t i = 0; i < 2; ++i) {
+          for (uint32_t j = 0; j < 2; ++j) {
+            direct_convert_pipelines_[i][j] = ui::d3d12::util::CreateComputePipeline(
+                device, direct_convert_shaders[i][j].code, direct_convert_shaders[i][j].size,
+                direct_convert_root_signature_);
+          }
+        }
+      }
+      if (!direct_convert_pipelines_[kDirectConvertHdr][0] ||
+          !direct_convert_pipelines_[kDirectConvertHdr][1] ||
+          !direct_convert_pipelines_[kDirectConvertDepth][0] ||
+          !direct_convert_pipelines_[kDirectConvertDepth][1]) {
+        REXGPU_ERROR(
+            "D3D12RenderTargetCache: Failed to create the direct resolve conversion "
+            "pipelines");
+      }
+    }
+
     // Transfer and clear vertex buffer, for quads of up to tile granularity.
     transfer_vertex_buffer_pool_ = std::make_unique<ui::d3d12::D3D12UploadBufferPool>(
         provider, std::max(ui::d3d12::D3D12UploadBufferPool::kDefaultPageSize,
@@ -1020,6 +1111,18 @@ void D3D12RenderTargetCache::Shutdown(bool from_destructor) {
   }
 
   transfer_vertex_buffer_pool_.reset();
+
+  for (DirectConvertTexture& direct_convert_texture : direct_convert_textures_) {
+    ui::d3d12::util::ReleaseAndNull(direct_convert_texture.resource);
+    direct_convert_texture.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    direct_convert_texture.failed = false;
+  }
+  for (size_t i = 0; i < 2; ++i) {
+    for (size_t j = 0; j < 2; ++j) {
+      ui::d3d12::util::ReleaseAndNull(direct_convert_pipelines_[i][j]);
+    }
+  }
+  ui::d3d12::util::ReleaseAndNull(direct_convert_root_signature_);
 
   for (size_t i = 0; i < rex::countof(host_depth_store_pipelines_); ++i) {
     ui::d3d12::util::ReleaseAndNull(host_depth_store_pipelines_[i]);
@@ -1589,6 +1692,118 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
     }
   }
 
+  // 2:10:10:10 float color and float24 depth (resolve_direct_hdr_depth):
+  // converted by a compute shader into a scratch texture, then copied.
+  uint32_t direct_convert_mode = UINT32_MAX;
+  uint32_t direct_convert_width = 0, direct_convert_height = 0;
+  int32_t direct_convert_samples[2] = {0, -1};
+  if (!direct_source && direct_mode > 0 && REXCVAR_GET(resolve_direct_hdr_depth) &&
+      GetPath() == Path::kHostRenderTargets && !draw_resolution_scaled &&
+      resolve_info.copy_dest_extent_length && !resolve_info.copy_dest_info.copy_dest_exp_bias &&
+      !resolve_info.copy_dest_info.copy_dest_array) {
+    const bool copying_depth = resolve_info.IsCopyingDepth();
+    const uint32_t dest_format = uint32_t(resolve_info.copy_dest_info.copy_dest_format);
+    const draw_util::ResolveEdramInfo edram_info =
+        copying_depth ? resolve_info.depth_edram_info : resolve_info.color_edram_info;
+    uint32_t mode = UINT32_MAX;
+    if (copying_depth) {
+      if (xenos::DepthRenderTargetFormat(edram_info.format) ==
+              xenos::DepthRenderTargetFormat::kD24FS8 &&
+          dest_format == uint32_t(xenos::TextureFormat::k_24_8_FLOAT)) {
+        mode = kDirectConvertDepth;
+      }
+    } else if (xenos::GetStorageColorFormat(xenos::ColorRenderTargetFormat(edram_info.format)) ==
+                   xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT &&
+               dest_format == uint32_t(xenos::ColorFormat::k_16_16_16_16_FLOAT)) {
+      mode = kDirectConvertHdr;
+    }
+    // The samples: one, or (color only) the average of both of 2x.
+    bool samples_ok = false;
+    const xenos::CopySampleSelect sample_select =
+        resolve_info.copy_dest_coordinate_info.copy_sample_select;
+    if (mode != UINT32_MAX) {
+      if (edram_info.msaa_samples == xenos::MsaaSamples::k1X) {
+        samples_ok = true;
+        direct_convert_samples[0] = 0;
+      } else if (edram_info.msaa_samples == xenos::MsaaSamples::k2X) {
+        const int32_t host_0 =
+            int32_t(draw_util::GetD3D10SampleIndexForGuest2xMSAA(0, msaa_2x_supported_));
+        const int32_t host_1 =
+            int32_t(draw_util::GetD3D10SampleIndexForGuest2xMSAA(1, msaa_2x_supported_));
+        if (sample_select == xenos::CopySampleSelect::k0) {
+          samples_ok = true;
+          direct_convert_samples[0] = host_0;
+        } else if (sample_select == xenos::CopySampleSelect::k1) {
+          samples_ok = true;
+          direct_convert_samples[0] = host_1;
+        } else if (sample_select == xenos::CopySampleSelect::k01 && mode == kDirectConvertHdr) {
+          samples_ok = true;
+          direct_convert_samples[0] = host_0;
+          direct_convert_samples[1] = host_1;
+        }
+      }
+    }
+    if (samples_ok &&
+        direct_convert_pipelines_[mode][edram_info.msaa_samples != xenos::MsaaSamples::k1X]) {
+      uint32_t span_base, span_row_length, span_rows, span_pitch;
+      resolve_info.GetCopyEdramTileSpan(span_base, span_row_length, span_rows, span_pitch);
+      GetResolveCopyRectanglesToDump(span_base, span_row_length, span_rows, span_pitch,
+                                     dump_rectangles_);
+      if (dump_rectangles_.size() == 1) {
+        const ResolveCopyDumpRectangle& rectangle = dump_rectangles_.front();
+        auto& d3d12_rt = *static_cast<D3D12RenderTarget*>(rectangle.render_target);
+        const RenderTargetKey rt_key = d3d12_rt.key();
+        const bool format_matches =
+            copying_depth
+                ? (rt_key.is_depth &&
+                   rt_key.GetDepthFormat() == xenos::DepthRenderTargetFormat::kD24FS8)
+                : (!rt_key.is_depth &&
+                   rt_key.GetColorFormat() ==
+                       GetColorKeyFormat(xenos::ColorRenderTargetFormat(edram_info.format)));
+        const uint32_t width = uint32_t(resolve_info.coordinate_info.width_div_8)
+                               << xenos::kResolveAlignmentPixelsLog2;
+        const uint32_t height = resolve_info.height_div_8 << xenos::kResolveAlignmentPixelsLog2;
+        if (!rectangle.row_first && rectangle.rows == span_rows && !rectangle.row_first_start &&
+            rectangle.row_last_end == span_row_length && format_matches &&
+            rt_key.msaa_samples == edram_info.msaa_samples &&
+            rt_key.GetPitchTiles() == edram_info.pitch_tiles &&
+            edram_info.base_tiles >= rt_key.base_tiles) {
+          const uint32_t tile_offset = edram_info.base_tiles - rt_key.base_tiles;
+          const uint32_t tile_width_pixels =
+              xenos::kEdramTileWidthSamples >>
+              uint32_t(rt_key.msaa_samples >= xenos::MsaaSamples::k4X);
+          const uint32_t tile_height_pixels =
+              xenos::kEdramTileHeightSamples >>
+              uint32_t(rt_key.msaa_samples >= xenos::MsaaSamples::k2X);
+          const uint32_t source_x = (tile_offset % edram_info.pitch_tiles) * tile_width_pixels +
+                                    (uint32_t(resolve_info.coordinate_info.edram_offset_x_div_8)
+                                     << xenos::kResolveAlignmentPixelsLog2);
+          const uint32_t source_y = (tile_offset / edram_info.pitch_tiles) * tile_height_pixels +
+                                    (uint32_t(resolve_info.coordinate_info.edram_offset_y_div_8)
+                                     << xenos::kResolveAlignmentPixelsLog2);
+          bool only_dependents = false;
+          if (source_x + width <= rt_key.GetWidth() &&
+              source_y + height <=
+                  GetRenderTargetHeight(rt_key.pitch_tiles_at_32bpp, rt_key.msaa_samples) &&
+              width <= kDirectConvertTextureSize && height <= kDirectConvertTextureSize &&
+              texture_cache.PrepareDirectResolve(resolve_info, width, height, only_dependents) &&
+              EnsureDirectConvertTexture(mode)) {
+            direct_source = &d3d12_rt;
+            direct_source_x = source_x;
+            direct_source_y = source_y;
+            direct_convert_mode = mode;
+            direct_convert_width = width;
+            direct_convert_height = height;
+            const int32_t skip_mode = REXCVAR_GET(resolve_direct_skip_memory);
+            direct_skip_memory =
+                !memory_copy_required && (skip_mode >= 2 || (skip_mode == 1 && only_dependents));
+            direct_invalidate_others = direct_skip_memory && !only_dependents;
+          }
+        }
+      }
+    }
+  }
+
   // Copying.
   bool copied = false;
   if (resolve_info.copy_dest_extent_length && !direct_skip_memory) {
@@ -1742,7 +1957,21 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
     }
   }
 
-  if (direct_source) {
+  if (direct_source && direct_convert_mode != UINT32_MAX) {
+    // Converted into the scratch texture, then copied from there (after the
+    // copy to memory, which makes the textures outdated).
+    ID3D12Resource* converted = RunDirectConvert(
+        direct_convert_mode, *direct_source, direct_source_x, direct_source_y, direct_convert_width,
+        direct_convert_height, direct_convert_samples[0], direct_convert_samples[1]);
+    if (!converted) {
+      // Too late to take the path through memory if it was skipped: this only
+      // happens if no descriptors could be obtained.
+      REXGPU_ERROR("D3D12RenderTargetCache: Direct HDR/depth resolve conversion failed");
+    } else {
+      texture_cache.CommitDirectResolve(resolve_info, converted, DXGI_FORMAT_UNKNOWN, 0, 0,
+                                        direct_invalidate_others);
+    }
+  } else if (direct_source) {
     // After the copy to memory, which makes the textures outdated.
     const D3D12_RESOURCE_STATES direct_source_state = direct_resolve_format != DXGI_FORMAT_UNKNOWN
                                                           ? D3D12_RESOURCE_STATE_RESOLVE_SOURCE
@@ -6142,6 +6371,116 @@ bool D3D12RenderTargetCache::TryResolveCopyDirectly(const draw_util::ResolveInfo
   // Dedicated direct resolve dispatches are staged behind the same preflight;
   // keep using the existing dump path until source-image direct shaders land.
   return DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch);
+}
+
+bool D3D12RenderTargetCache::EnsureDirectConvertTexture(uint32_t mode) {
+  DirectConvertTexture& scratch = direct_convert_textures_[mode];
+  if (scratch.resource) {
+    return true;
+  }
+  if (scratch.failed) {
+    return false;
+  }
+  scratch.failed = true;
+  D3D12_RESOURCE_DESC resource_desc;
+  resource_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  resource_desc.Alignment = 0;
+  resource_desc.Width = kDirectConvertTextureSize;
+  resource_desc.Height = kDirectConvertTextureSize;
+  resource_desc.DepthOrArraySize = 1;
+  resource_desc.MipLevels = 1;
+  resource_desc.Format =
+      mode == kDirectConvertDepth ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
+  resource_desc.SampleDesc.Count = 1;
+  resource_desc.SampleDesc.Quality = 0;
+  resource_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+  resource_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
+  if (FAILED(device->CreateCommittedResource(
+          &ui::d3d12::util::kHeapPropertiesDefault, D3D12_HEAP_FLAG_NONE, &resource_desc,
+          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&scratch.resource)))) {
+    REXGPU_ERROR("D3D12RenderTargetCache: Failed to create the direct resolve conversion texture");
+    scratch.resource = nullptr;
+    return false;
+  }
+  scratch.resource->SetName(mode == kDirectConvertDepth ? L"Direct Resolve Convert Depth"
+                                                        : L"Direct Resolve Convert HDR");
+  scratch.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  scratch.failed = false;
+  return true;
+}
+
+ID3D12Resource* D3D12RenderTargetCache::RunDirectConvert(uint32_t mode, D3D12RenderTarget& source,
+                                                         uint32_t source_x, uint32_t source_y,
+                                                         uint32_t width, uint32_t height,
+                                                         int32_t host_sample_0,
+                                                         int32_t host_sample_1) {
+  const RenderTargetKey key = source.key();
+  const bool multisampled = key.msaa_samples != xenos::MsaaSamples::k1X;
+  ID3D12PipelineState* pipeline = direct_convert_pipelines_[mode][multisampled];
+  DirectConvertTexture& scratch = direct_convert_textures_[mode];
+  if (!pipeline || !scratch.resource || width > kDirectConvertTextureSize ||
+      height > kDirectConvertTextureSize) {
+    return nullptr;
+  }
+  // Source SRV and destination UAV.
+  ui::d3d12::util::DescriptorCpuGpuHandlePair descriptors[2];
+  if (!command_processor_.RequestOneUseSingleViewDescriptors(2, descriptors)) {
+    return nullptr;
+  }
+  ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
+  D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc;
+  srv_desc.Format = mode == kDirectConvertDepth ? GetDepthSRVDepthDXGIFormat(key.GetDepthFormat())
+                                                : GetColorResourceDXGIFormat(key.GetColorFormat());
+  srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  if (multisampled) {
+    srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+  } else {
+    srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv_desc.Texture2D.MostDetailedMip = 0;
+    srv_desc.Texture2D.MipLevels = 1;
+    srv_desc.Texture2D.PlaneSlice = 0;
+    srv_desc.Texture2D.ResourceMinLODClamp = 0.0f;
+  }
+  device->CreateShaderResourceView(source.resource(), &srv_desc, descriptors[0].first);
+  D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc;
+  uav_desc.Format =
+      mode == kDirectConvertDepth ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
+  uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+  uav_desc.Texture2D.MipSlice = 0;
+  uav_desc.Texture2D.PlaneSlice = 0;
+  device->CreateUnorderedAccessView(scratch.resource, nullptr, &uav_desc, descriptors[1].first);
+
+  command_processor_.PushTransitionBarrier(
+      source.resource(), source.SetResourceState(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  // The previous contents aren't needed, but a copy from them may still be
+  // reading.
+  command_processor_.PushTransitionBarrier(scratch.resource, scratch.state,
+                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
+  command_list.D3DSetComputeRootSignature(direct_convert_root_signature_);
+  DirectConvertConstants constants;
+  constants.source_offset[0] = int32_t(source_x);
+  constants.source_offset[1] = int32_t(source_y);
+  constants.size[0] = width;
+  constants.size[1] = height;
+  constants.sample_0 = host_sample_0;
+  constants.sample_1 = host_sample_1;
+  // As the EDRAM dump stores float24 depth.
+  constants.round_depth =
+      uint32_t(!depth_float24_convert_in_pixel_shader() && depth_float24_round());
+  command_list.D3DSetComputeRoot32BitConstants(0, sizeof(constants) / sizeof(uint32_t), &constants,
+                                               0);
+  command_list.D3DSetComputeRootDescriptorTable(1, descriptors[0].second);
+  command_list.D3DSetComputeRootDescriptorTable(2, descriptors[1].second);
+  command_processor_.SetExternalPipeline(pipeline);
+  command_processor_.SubmitBarriers();
+  command_list.D3DDispatch((width + 7) / 8, (height + 7) / 8, 1);
+  command_processor_.PushTransitionBarrier(scratch.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                           D3D12_RESOURCE_STATE_COPY_SOURCE);
+  scratch.state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+  return scratch.resource;
 }
 
 bool D3D12RenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dump_row_length_used,

@@ -165,8 +165,9 @@ class D3D12TextureCache final : public TextureCache {
 
   // Direct resolves (cvar resolve_direct_to_texture): instead of going through
   // the EDRAM buffer, guest memory and a texture load, a resolve of a color
-  // render target is copied straight into the host textures whose data it
-  // replaces.
+  // render target (or, converted by the render target cache, of 2:10:10:10
+  // float color or float24 depth) is copied straight into the host textures
+  // whose data it replaces.
   //
   // Collects the textures made of the resolve's destination (address, size,
   // format - whether up to date or not: games resolve to the same memory in
