@@ -1472,7 +1472,8 @@ void D3D12RenderTargetCache::WriteEdramUintPow2UAVDescriptor(D3D12_CPU_DESCRIPTO
 
 bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMemory& shared_memory,
                                      D3D12TextureCache& texture_cache,
-                                     uint32_t& written_address_out, uint32_t& written_length_out) {
+                                     uint32_t& written_address_out, uint32_t& written_length_out,
+                                     bool memory_copy_required) {
   written_address_out = 0;
   written_length_out = 0;
 
@@ -1498,9 +1499,99 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
 
   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
 
+  // Direct resolve: a copy of one host render target's rectangle straight into
+  // the host textures that hold this data.
+  D3D12RenderTarget* direct_source = nullptr;
+  uint32_t direct_source_x = 0, direct_source_y = 0;
+  // Not DXGI_FORMAT_UNKNOWN if the samples are averaged.
+  DXGI_FORMAT direct_resolve_format = DXGI_FORMAT_UNKNOWN;
+  bool direct_skip_memory = false;
+  bool direct_invalidate_others = false;
+  const int32_t direct_mode = REXCVAR_GET(resolve_direct_to_texture);
+  if (direct_mode > 0 && GetPath() == Path::kHostRenderTargets && !draw_resolution_scaled &&
+      resolve_info.copy_dest_extent_length && !resolve_info.IsCopyingDepth()) {
+    const draw_util::ResolveEdramInfo edram_info = resolve_info.color_edram_info;
+    const auto source_format = xenos::ColorRenderTargetFormat(edram_info.format);
+    const xenos::ColorRenderTargetFormat source_storage_format =
+        xenos::GetStorageColorFormat(source_format);
+    const xenos::ColorFormat dest_format = resolve_info.copy_dest_info.copy_dest_format;
+    // Copies don't convert: only from render targets whose host format holds
+    // exactly the bits the path through memory writes, to textures of the same
+    // host format.
+    const bool formats_usable =
+        (source_storage_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 &&
+         dest_format == xenos::ColorFormat::k_8_8_8_8) ||
+        (source_storage_format == xenos::ColorRenderTargetFormat::k_2_10_10_10 &&
+         dest_format == xenos::ColorFormat::k_2_10_10_10);
+    const xenos::CopySampleSelect sample_select =
+        resolve_info.copy_dest_coordinate_info.copy_sample_select;
+    // Multisampled sources only by averaging all samples of 8888, which
+    // ResolveSubresourceRegion does.
+    const bool samples_usable =
+        edram_info.msaa_samples == xenos::MsaaSamples::k1X ||
+        (direct_mode >= 2 && source_storage_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 &&
+         command_processor_.IsCommandList1Available() &&
+         ((edram_info.msaa_samples == xenos::MsaaSamples::k2X && msaa_2x_supported_ &&
+           sample_select == xenos::CopySampleSelect::k01) ||
+          (edram_info.msaa_samples == xenos::MsaaSamples::k4X &&
+           sample_select == xenos::CopySampleSelect::k0123)));
+    if (formats_usable && samples_usable) {
+      uint32_t span_base, span_row_length, span_rows, span_pitch;
+      resolve_info.GetCopyEdramTileSpan(span_base, span_row_length, span_rows, span_pitch);
+      GetResolveCopyRectanglesToDump(span_base, span_row_length, span_rows, span_pitch,
+                                     dump_rectangles_);
+      // One render target must own the whole source area, with the layout the
+      // resolve assumes.
+      if (dump_rectangles_.size() == 1) {
+        const ResolveCopyDumpRectangle& rectangle = dump_rectangles_.front();
+        auto& d3d12_rt = *static_cast<D3D12RenderTarget*>(rectangle.render_target);
+        const RenderTargetKey rt_key = d3d12_rt.key();
+        const uint32_t width = uint32_t(resolve_info.coordinate_info.width_div_8)
+                               << xenos::kResolveAlignmentPixelsLog2;
+        const uint32_t height = resolve_info.height_div_8 << xenos::kResolveAlignmentPixelsLog2;
+        if (!rectangle.row_first && rectangle.rows == span_rows && !rectangle.row_first_start &&
+            rectangle.row_last_end == span_row_length && !rt_key.is_depth &&
+            rt_key.GetColorFormat() == GetColorKeyFormat(source_format) &&
+            rt_key.msaa_samples == edram_info.msaa_samples &&
+            rt_key.GetPitchTiles() == edram_info.pitch_tiles &&
+            edram_info.base_tiles >= rt_key.base_tiles) {
+          const uint32_t tile_offset = edram_info.base_tiles - rt_key.base_tiles;
+          const uint32_t tile_width_pixels =
+              xenos::kEdramTileWidthSamples >>
+              uint32_t(rt_key.msaa_samples >= xenos::MsaaSamples::k4X);
+          const uint32_t tile_height_pixels =
+              xenos::kEdramTileHeightSamples >>
+              uint32_t(rt_key.msaa_samples >= xenos::MsaaSamples::k2X);
+          const uint32_t source_x = (tile_offset % edram_info.pitch_tiles) * tile_width_pixels +
+                                    (uint32_t(resolve_info.coordinate_info.edram_offset_x_div_8)
+                                     << xenos::kResolveAlignmentPixelsLog2);
+          const uint32_t source_y = (tile_offset / edram_info.pitch_tiles) * tile_height_pixels +
+                                    (uint32_t(resolve_info.coordinate_info.edram_offset_y_div_8)
+                                     << xenos::kResolveAlignmentPixelsLog2);
+          bool only_dependents = false;
+          if (source_x + width <= rt_key.GetWidth() &&
+              source_y + height <=
+                  GetRenderTargetHeight(rt_key.pitch_tiles_at_32bpp, rt_key.msaa_samples) &&
+              texture_cache.PrepareDirectResolve(resolve_info, width, height, only_dependents)) {
+            direct_source = &d3d12_rt;
+            direct_source_x = source_x;
+            direct_source_y = source_y;
+            if (rt_key.msaa_samples != xenos::MsaaSamples::k1X) {
+              direct_resolve_format = GetColorResourceDXGIFormat(rt_key.GetColorFormat());
+            }
+            const int32_t skip_mode = REXCVAR_GET(resolve_direct_skip_memory);
+            direct_skip_memory =
+                !memory_copy_required && (skip_mode >= 2 || (skip_mode == 1 && only_dependents));
+            direct_invalidate_others = direct_skip_memory && !only_dependents;
+          }
+        }
+      }
+    }
+  }
+
   // Copying.
   bool copied = false;
-  if (resolve_info.copy_dest_extent_length) {
+  if (resolve_info.copy_dest_extent_length && !direct_skip_memory) {
     draw_util::ResolveCopyShaderConstants copy_shader_constants;
     uint32_t copy_group_count_x, copy_group_count_y;
     draw_util::ResolveCopyShaderIndex copy_shader =
@@ -1649,6 +1740,19 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
                resolve_info.copy_dest_base == hdr_frontbuffer_written_address_) {
       hdr_frontbuffer_valid_ = false;
     }
+  }
+
+  if (direct_source) {
+    // After the copy to memory, which makes the textures outdated.
+    const D3D12_RESOURCE_STATES direct_source_state = direct_resolve_format != DXGI_FORMAT_UNKNOWN
+                                                          ? D3D12_RESOURCE_STATE_RESOLVE_SOURCE
+                                                          : D3D12_RESOURCE_STATE_COPY_SOURCE;
+    command_processor_.PushTransitionBarrier(direct_source->resource(),
+                                             direct_source->SetResourceState(direct_source_state),
+                                             direct_source_state);
+    texture_cache.CommitDirectResolve(resolve_info, direct_source->resource(),
+                                      direct_resolve_format, direct_source_x, direct_source_y,
+                                      direct_invalidate_others);
   }
 
   // Clearing.

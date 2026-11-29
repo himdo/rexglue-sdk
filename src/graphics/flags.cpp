@@ -41,6 +41,28 @@ REXCVAR_DEFINE_STRING(dump_shaders, "", "GPU", "Path to dump shaders to");
 REXCVAR_DEFINE_BOOL(use_fuzzy_alpha_epsilon, false, "GPU",
                     "Use approximate compare for alpha test values to prevent "
                     "flickering on NVIDIA graphics cards");
+// Direct resolves to textures, used by the Direct3D 12 and the Vulkan backends.
+REXCVAR_DEFINE_INT32(resolve_direct_to_texture, 2, "GPU",
+                     "Copy resolves of 8888 and 2:10:10:10 color render targets straight into "
+                     "the host textures that hold the resolved picture, instead of reloading "
+                     "those textures from guest memory: 0 = off, 1 = single-sampled render "
+                     "targets only, 2 = also averaged multisampled 8888 ones (may differ from "
+                     "the normal path by one rounding step)")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(resolve_direct_mip_chains, true, "GPU",
+                    "With resolve_direct_to_texture, also write resolves directly into the "
+                    "mip levels of textures that have several (Fable II renders a 256x256 "
+                    "texture with three smaller levels for each character in view, every frame)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(resolve_direct_skip_memory, 2, "GPU",
+                     "With resolve_direct_to_texture, whether a resolve written directly to "
+                     "textures is still copied to guest memory: 0 = always, 1 = not when no "
+                     "other texture currently holds data from that memory, 2 = never (other "
+                     "textures made from that memory in another format become outdated, and "
+                     "would reload what the memory held before)")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(gpu_debug_markers, false, "GPU",
                     "Insert debug markers into GPU command streams for tools "
                     "like PIX and RenderDoc. Automatically enabled when "

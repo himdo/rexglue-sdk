@@ -56,8 +56,6 @@ REXCVAR_DEFINE_BOOL(resolve_direct_hdr_depth, true, "GPU/Vulkan",
                     "textures made of the destination, through a compute shader that converts "
                     "them as the path through memory does")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
-REXCVAR_DECLARE(int32_t, resolve_direct_to_texture);
-REXCVAR_DECLARE(int32_t, resolve_direct_skip_memory);
 
 REXCVAR_DEFINE_BOOL(skip_color_overwrite_transfers, false, "GPU/Vulkan",
                     "Don't copy the previous EDRAM contents into a color render target when "

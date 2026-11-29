@@ -3091,7 +3091,7 @@ bool D3D12CommandProcessor::IssueCopy() {
       !ShouldForceReadbackResolve(register_file_->values[XE_GPU_REG_RB_COPY_DEST_BASE])) {
     uint32_t written_address, written_length;
     return render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
-                                         written_address, written_length);
+                                         written_address, written_length, false);
   }
   return IssueCopy_ReadbackResolvePath();
 }
