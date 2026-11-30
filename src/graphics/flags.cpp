@@ -55,7 +55,7 @@ REXCVAR_DEFINE_BOOL(resolve_direct_mip_chains, true, "GPU",
                     "mip levels of textures that have several (Fable II renders a 256x256 "
                     "texture with three smaller levels for each character in view, every frame)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
-REXCVAR_DEFINE_INT32(resolve_direct_skip_memory, 2, "GPU",
+REXCVAR_DEFINE_INT32(resolve_direct_skip_memory, 0, "GPU",
                      "With resolve_direct_to_texture, whether a resolve written directly to "
                      "textures is still copied to guest memory: 0 = always, 1 = not when no "
                      "other texture currently holds data from that memory, 2 = never (other "
