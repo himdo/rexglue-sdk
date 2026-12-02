@@ -212,6 +212,7 @@ rex_set_swap_color_grade
 ?SetActiveCpu@XThread@system@rex@@QEAAXE@Z
 ?SetCursorVisibility@Window@ui@rex@@QEAAXW4CursorVisibility@123@@Z
 ?SetDesiredLogicalSize@Window@ui@rex@@QEAAXII@Z
+?SetDeviceAssignment@InputSystem@input@rex@@QEAAXV?$unique_ptr@VDeviceAssignment@input@rex@@U?$default_delete@VDeviceAssignment@input@rex@@@std@@@std@@@Z
 ?SetFlagByName@cvar@rex@@YA_NV?$basic_string_view@DU?$char_traits@D@std@@@std@@0@Z
 ?SetFullscreen@Window@ui@rex@@QEAAX_N@Z
 ?SetImmediateDrawer@ImGuiDrawer@ui@rex@@QEAAXPEAVImmediateDrawer@23@@Z
