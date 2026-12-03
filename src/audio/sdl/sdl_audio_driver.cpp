@@ -26,6 +26,18 @@
 
 REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
 
+// Some endpoints report 5.1 or 7.1 but only play the front pair to the ears
+// (a "7.1" USB headset with its virtual surround off, an HDMI TV's own
+// speakers). Handing those the 5.1 mix loses centre and rear, so a voice
+// behind the camera goes silent. "stereo" folds the mix to two channels on the
+// host whatever the endpoint reports; "surround" keeps all six even on a
+// stereo endpoint and leaves the downmix to SDL.
+REXCVAR_DEFINE_STRING(audio_output_channels, "auto", "Audio",
+                      "Output channels: auto (stereo fold on endpoints with 2 channels or "
+                      "fewer, 5.1 otherwise), stereo (always fold to 2), surround (always 5.1)")
+    .allowed({"auto", "stereo", "surround"})
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 namespace rex::audio::sdl {
 
 SDLAudioDriver::SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore)
@@ -94,7 +106,13 @@ bool SDLAudioDriver::InitializeDevice() {
 
   // A 1-channel device gets the stereo fold too, then SDL collapses to mono.
   // Handing it a 6ch stream instead would use SDL's own downmix.
-  if (obtained_spec.channels <= 2) {
+  // On a wider endpoint SDL only copies 5.1 into its layout (5.1 to 7.1 leaves
+  // the side pair silent and folds nothing to the front), so "stereo" is the
+  // way to keep centre and rear on an endpoint that only plays the front pair.
+  const std::string& output_channels = REXCVAR_GET(audio_output_channels);
+  const bool fold_to_stereo = output_channels == "stereo" ||
+                              (output_channels != "surround" && obtained_spec.channels <= 2);
+  if (fold_to_stereo) {
     SDL_DestroyAudioStream(sdl_stream_);
     sdl_stream_ = nullptr;
     desired_spec.channels = 2;
@@ -116,9 +134,12 @@ bool SDLAudioDriver::InitializeDevice() {
   // first thing worth knowing when a report says the balance is wrong on one
   // speaker setup and right on another.
   const char* device_name = SDL_GetAudioDeviceName(sdl_device);
-  REXAPU_INFO("audio endpoint '{}': {} ch, {} Hz, format 0x{:04X}; submitting {} ch",
-              device_name ? device_name : "?", obtained_spec.channels, obtained_spec.freq,
-              static_cast<uint32_t>(obtained_spec.format), static_cast<int>(sdl_device_channels_));
+  REXAPU_INFO(
+      "audio endpoint '{}': {} ch, {} Hz, format 0x{:04X}; submitting {} ch "
+      "(audio_output_channels={})",
+      device_name ? device_name : "?", obtained_spec.channels, obtained_spec.freq,
+      static_cast<uint32_t>(obtained_spec.format), static_cast<int>(sdl_device_channels_),
+      output_channels);
 
   if (!SDL_ResumeAudioDevice(sdl_device)) {
     REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());
