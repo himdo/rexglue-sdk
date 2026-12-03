@@ -17,6 +17,7 @@
 #include <string>
 
 #include <rex/cvar.h>
+#include <rex/graphics/frame_limiter.h>
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/video_mode_util.h>
@@ -497,6 +498,17 @@ void VdSwap_entry(mapped_void buffer_ptr,      // ptr into primary ringbuffer
   // Fill the rest of the buffer with NOP packets.
   for (uint32_t i = offset; i < 64; i++) {
     dwords[i] = xenos::MakePacketType2();
+  }
+
+  // frame_limit_at_vdswap: the game thread waits here, after its frame is
+  // queued, for the next frame slot, so it starts the next frame (and reads the
+  // controller) right after the swap slot instead of running frames ahead of
+  // the GPU. The cvars are defined in the GPU plugin, hence the registry query.
+  if (REXCVAR_QUERY(bool, frame_limit_at_vdswap)) {
+    static rex::graphics::FrameLimiter vdswap_limiter;
+    vdswap_limiter.Pace(REXCVAR_QUERY(int32_t, frame_limit),
+                        REXCVAR_QUERY(bool, frame_limit_vblank_sync),
+                        REXCVAR_QUERY(int32_t, frame_limit_vblank_offset_ms));
   }
 }
 

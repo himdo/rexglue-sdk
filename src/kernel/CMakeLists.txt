@@ -53,6 +53,7 @@ set(REXKERNEL_SOURCES
     xboxkrnl/xboxkrnl_load_profile.cpp
     # xboxkrnl/xboxkrnl_usbcam.cpp  # TODO: lol eventually.
     xboxkrnl/xboxkrnl_video.cpp
+    ../graphics/frame_limiter.cpp  # VdSwap pacing (frame_limit_at_vdswap)
     xboxkrnl/xboxkrnl_xconfig.cpp
     xboxkrnl/xboxkrnl_audio.cpp
     xboxkrnl/xboxkrnl_audio_xma.cpp
