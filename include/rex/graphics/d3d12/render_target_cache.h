@@ -69,6 +69,14 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   bool Update(bool is_rasterization_done, reg::RB_DEPTHCONTROL normalized_depth_control,
               uint32_t normalized_color_mask, const Shader& vertex_shader) override;
 
+  // If the draw is a Direct3D 9 clear through a 4x multisampled view of EDRAM
+  // (edram_forward_4x_clears), applies it straight to the host render targets
+  // holding that memory and returns true: the draw must then be dropped.
+  bool TryForwardClearThrough4xView(const memory::Memory& memory, const Shader& vertex_shader,
+                                    const Shader* pixel_shader,
+                                    reg::RB_DEPTHCONTROL normalized_depth_control,
+                                    uint32_t normalized_color_mask);
+
   void InvalidateCommandListRenderTargets() {
     are_current_command_list_render_targets_valid_ = false;
   }

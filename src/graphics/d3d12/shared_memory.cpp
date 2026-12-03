@@ -17,6 +17,9 @@
 #include <rex/cvar.h>
 #include <rex/graphics/d3d12/command_processor.h>
 #include <rex/graphics/d3d12/shared_memory.h>
+#include <rex/graphics/flags.h>
+#include <rex/graphics/frame_events.h>
+#include <rex/hash.h>
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/ui/d3d12/d3d12_util.h>
@@ -309,30 +312,68 @@ bool D3D12SharedMemory::UploadRanges(
   CommitUAVWritesAndTransitionBuffer(D3D12_RESOURCE_STATE_COPY_DEST);
   command_processor_.SubmitBarriers();
   auto& command_list = command_processor_.GetDeferredCommandList();
-  for (auto upload_range : upload_page_ranges) {
-    uint32_t upload_range_start = upload_range.first;
-    uint32_t upload_range_length = upload_range.second;
-    while (upload_range_length != 0) {
+  const uint32_t page_size = uint32_t(1) << page_size_log2();
+  const bool skip_unchanged = REXCVAR_GET(shared_memory_skip_unchanged_uploads);
+  // Copies [run_start, run_start + run_length) pages to the GPU buffer.
+  auto copy_run = [&](uint32_t run_start, uint32_t run_length) -> bool {
+    while (run_length != 0) {
       ID3D12Resource* upload_buffer;
       size_t upload_buffer_offset, upload_buffer_size;
       uint8_t* upload_buffer_mapping = upload_buffer_pool_->RequestPartial(
-          command_processor_.GetCurrentSubmission(), upload_range_length << page_size_log2(),
-          size_t(1) << page_size_log2(), &upload_buffer, &upload_buffer_offset, &upload_buffer_size,
-          nullptr);
+          command_processor_.GetCurrentSubmission(), run_length << page_size_log2(), page_size,
+          &upload_buffer, &upload_buffer_offset, &upload_buffer_size, nullptr);
       if (upload_buffer_mapping == nullptr) {
         REXGPU_ERROR("Shared memory: Failed to get an upload buffer");
+        // Not copied: make them be requested again.
+        InvalidateRangeForReupload(run_start << page_size_log2(), run_length << page_size_log2());
         return false;
       }
-      MakeRangeValid(upload_range_start << page_size_log2(), uint32_t(upload_buffer_size), false);
-      std::memcpy(upload_buffer_mapping,
-                  memory().TranslatePhysical(upload_range_start << page_size_log2()),
+      CountFrameEvent(g_frame_events.upload_bytes, upload_buffer_size);
+      std::memcpy(upload_buffer_mapping, memory().TranslatePhysical(run_start << page_size_log2()),
                   upload_buffer_size);
-      command_list.D3DCopyBufferRegion(buffer_, upload_range_start << page_size_log2(),
-                                       upload_buffer, UINT64(upload_buffer_offset),
-                                       UINT64(upload_buffer_size));
+      command_list.D3DCopyBufferRegion(buffer_, run_start << page_size_log2(), upload_buffer,
+                                       UINT64(upload_buffer_offset), UINT64(upload_buffer_size));
       uint32_t upload_buffer_pages = uint32_t(upload_buffer_size >> page_size_log2());
-      upload_range_start += upload_buffer_pages;
-      upload_range_length -= upload_buffer_pages;
+      run_start += upload_buffer_pages;
+      run_length -= upload_buffer_pages;
+    }
+    return true;
+  };
+  for (auto upload_range : upload_page_ranges) {
+    const uint32_t range_start = upload_range.first;
+    const uint32_t range_end = upload_range.first + upload_range.second;
+    // Protect (and mark valid) first, then read the guest data: a write after
+    // this point is caught by the protection and invalidates the pages again.
+    MakeRangeValid(range_start << page_size_log2(), upload_range.second << page_size_log2(), false);
+    // Copy only the pages whose guest data differs from what the GPU copy was
+    // last uploaded with (unchanged pages are common: a CPU write invalidates
+    // the 256 KB around it, and with it unrelated pages and textures).
+    uint32_t run_start = range_start;
+    for (uint32_t page = range_start; page < range_end; ++page) {
+      uint64_t& page_hash = page_content_hash(page);
+      bool changed = true;
+      if (skip_unchanged) {
+        uint64_t hash =
+            XXH3_64bits(memory().TranslatePhysical(page << page_size_log2()), page_size);
+        hash = hash ? hash : 1;
+        changed = hash != page_hash;
+        page_hash = hash;
+      } else {
+        page_hash = 0;
+      }
+      if (!changed) {
+        CountFrameEvent(g_frame_events.upload_bytes_skipped, page_size);
+        if (page > run_start && !copy_run(run_start, page - run_start)) {
+          // The rest of the range was marked valid but isn't processed.
+          const uint32_t rest_pages = range_end - page;
+          InvalidateRangeForReupload(page << page_size_log2(), rest_pages << page_size_log2());
+          return false;
+        }
+        run_start = page + 1;
+      }
+    }
+    if (range_end > run_start && !copy_run(run_start, range_end - run_start)) {
+      return false;
     }
   }
   return true;

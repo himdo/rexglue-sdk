@@ -16,6 +16,7 @@
 
 #include <rex/assert.h>
 #include <rex/cvar.h>
+#include <rex/graphics/flags.h>
 #include <rex/graphics/frame_events.h>
 #include <rex/graphics/vulkan/command_processor.h>
 #include <rex/graphics/vulkan/deferred_command_buffer.h>
@@ -24,11 +25,6 @@
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/ui/vulkan/util.h>
-
-REXCVAR_DEFINE_BOOL(shared_memory_skip_unchanged_uploads, true, "GPU/Vulkan",
-                    "When guest memory is uploaded to the GPU again, compare each page with a "
-                    "hash of what was last uploaded and skip the copy for unchanged pages (and "
-                    "the reload of textures whose pages are all unchanged)");
 
 REXCVAR_DEFINE_BOOL(vulkan_sparse_shared_memory, true, "GPU/Vulkan",
                     "Use sparse shared memory on Vulkan")

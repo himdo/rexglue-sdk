@@ -36,6 +36,7 @@ REXCVAR_DECLARE(bool, readback_memexport);
 REXCVAR_DECLARE(bool, readback_memexport_fast);
 REXCVAR_DECLARE(bool, terrain_tess_cpu);
 REXCVAR_DECLARE(bool, skinning_cpu);
+REXCVAR_DECLARE(bool, memexport_skip_cpu_computed);
 REXCVAR_DECLARE(bool, readback_memexport_fast_wait);
 REXCVAR_DECLARE(bool, occlusion_query_enable);
 REXCVAR_DECLARE(int32_t, query_occlusion_fake_sample_count);
@@ -52,12 +53,15 @@ REXCVAR_DECLARE(bool, native_2x_msaa);
 REXCVAR_DECLARE(bool, snorm16_render_target_full_range);
 REXCVAR_DECLARE(bool, mrt_edram_used_range_clamp_to_min);
 REXCVAR_DECLARE(bool, direct_host_resolve);
+REXCVAR_DECLARE(bool, edram_forward_4x_clears);
+REXCVAR_DECLARE(bool, edram_skip_layout_mismatch_transfers);
 
 // GPU Enhancements
 REXCVAR_DECLARE(std::string, pixel_shader_constant_overrides);
 
 // GPU Textures
 REXCVAR_DECLARE(bool, gpu_allow_invalid_fetch_constants);
+REXCVAR_DECLARE(bool, shared_memory_skip_unchanged_uploads);
 REXCVAR_DECLARE(bool, gpu_3d_to_2d_texture);
 REXCVAR_DECLARE(int32_t, anisotropic_override);
 REXCVAR_DECLARE(int32_t, texture_cache_memory_limit_render_to_texture);
