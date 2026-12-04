@@ -703,6 +703,13 @@ void D3D12TextureCache::RequestTextures(uint32_t used_texture_mask) {
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
 
   TextureCache::RequestTextures(used_texture_mask);
+  if (direct_resolve_rebind_needed_) {
+    // A texture loaded above had red and blue exchanged by a direct resolve
+    // before, so the descriptors of its bindings must be made again.
+    direct_resolve_rebind_needed_ = false;
+    ResetTextureBindings();
+    TextureCache::RequestTextures(used_texture_mask);
+  }
 
   // Pre-create 3D-as-2D wrappers before draw setup. Wrapper loading may bind
   // compute pipelines and must happen in the texture request phase.
@@ -778,7 +785,7 @@ bool D3D12TextureCache::AreActiveTextureSRVKeysUpToDate(
       }
       continue;
     }
-    if (key.key != binding->key || key.host_swizzle != binding->host_swizzle ||
+    if (key.key != binding->key || key.host_swizzle != GetBindingDescriptorHostSwizzle(*binding) ||
         key.swizzled_signs != binding->swizzled_signs) {
       return false;
     }
@@ -799,7 +806,7 @@ void D3D12TextureCache::WriteActiveTextureSRVKeys(
       continue;
     }
     key.key = binding->key;
-    key.host_swizzle = binding->host_swizzle;
+    key.host_swizzle = GetBindingDescriptorHostSwizzle(*binding);
     key.swizzled_signs = binding->swizzled_signs;
   }
 }
@@ -1390,9 +1397,12 @@ ID3D12Resource* D3D12TextureCache::RequestSwapTexture(D3D12_SHADER_RESOURCE_VIEW
       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   srv_desc_out.Format = GetDXGIUnormFormat(key);
   srv_desc_out.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  uint32_t swap_host_swizzle = GuestToHostSwizzle(fetch.swizzle, GetHostFormatSwizzle(key));
+  if (texture->rb_exchanged()) {
+    swap_host_swizzle = ExchangeRedBlueInSwizzle(swap_host_swizzle);
+  }
   srv_desc_out.Shader4ComponentMapping =
-      GuestToHostSwizzle(fetch.swizzle, GetHostFormatSwizzle(key)) |
-      D3D12_SHADER_COMPONENT_MAPPING_ALWAYS_SET_BIT_AVOIDING_ZEROMEM_MISTAKES;
+      swap_host_swizzle | D3D12_SHADER_COMPONENT_MAPPING_ALWAYS_SET_BIT_AVOIDING_ZEROMEM_MISTAKES;
   srv_desc_out.Texture2D.MostDetailedMip = 0;
   srv_desc_out.Texture2D.MipLevels = 1;
   srv_desc_out.Texture2D.PlaneSlice = 0;
@@ -1424,6 +1434,34 @@ D3D12TextureCache::D3D12Texture::D3D12Texture(D3D12TextureCache& texture_cache,
 
 D3D12TextureCache::D3D12Texture::~D3D12Texture() {
   auto& d3d12_texture_cache = static_cast<D3D12TextureCache&>(texture_cache());
+  {
+    auto& last = d3d12_texture_cache.direct_resolve_last_targets_;
+    last.erase(std::remove_if(
+                   last.begin(), last.end(),
+                   [this](const DirectResolveTarget& target) { return target.texture == this; }),
+               last.end());
+  }
+  if (direct_resolve_candidate_) {
+    std::vector<std::pair<uint32_t, uint32_t>> direct_levels;
+    // With mip chains whatever resolve_direct_mip_chains is now: it may have
+    // changed since the texture was listed.
+    d3d12_texture_cache.GetDirectResolveLevels(*this, true, direct_levels);
+    for (const std::pair<uint32_t, uint32_t>& direct_level : direct_levels) {
+      auto candidates_it = d3d12_texture_cache.direct_resolve_candidates_.find(direct_level.first);
+      if (candidates_it == d3d12_texture_cache.direct_resolve_candidates_.end()) {
+        continue;
+      }
+      auto& entries = candidates_it->second;
+      entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                   [this](const std::pair<D3D12Texture*, uint32_t>& entry) {
+                                     return entry.first == this;
+                                   }),
+                    entries.end());
+      if (entries.empty()) {
+        d3d12_texture_cache.direct_resolve_candidates_.erase(candidates_it);
+      }
+    }
+  }
   for (const auto& descriptor_pair : srv_descriptors_) {
     d3d12_texture_cache.ReleaseTextureDescriptor(descriptor_pair.second);
   }
@@ -1561,6 +1599,24 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, 
                                                               bool load_mips) {
   D3D12Texture& d3d12_texture = static_cast<D3D12Texture&>(texture);
   TextureKey texture_key = d3d12_texture.key();
+
+  if (load_base && d3d12_texture.rb_exchanged()) {
+    // Loaded from memory again after a red/blue-exchanging direct resolve.
+    d3d12_texture.set_rb_exchanged(false);
+    direct_resolve_rebind_needed_ = true;
+  }
+  if (!d3d12_texture.direct_resolve_candidate()) {
+    // Levels a resolve may be copied to directly later.
+    std::vector<std::pair<uint32_t, uint32_t>> direct_levels;
+    GetDirectResolveLevels(d3d12_texture, REXCVAR_GET(resolve_direct_mip_chains), direct_levels);
+    if (!direct_levels.empty()) {
+      d3d12_texture.set_direct_resolve_candidate();
+      for (const std::pair<uint32_t, uint32_t>& direct_level : direct_levels) {
+        direct_resolve_candidates_[direct_level.first].emplace_back(&d3d12_texture,
+                                                                    direct_level.second);
+      }
+    }
+  }
 
   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
   ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
@@ -2036,6 +2092,9 @@ ID3D12Resource* D3D12TextureCache::D3D12Texture::GetOrCreate3DAs2DResource(
 uint32_t D3D12TextureCache::FindOrCreateTextureDescriptor(D3D12Texture& texture,
                                                           xenos::DataDimension dimension,
                                                           bool is_signed, uint32_t host_swizzle) {
+  if (texture.rb_exchanged()) {
+    host_swizzle = ExchangeRedBlueInSwizzle(host_swizzle);
+  }
   D3D12Texture::SRVDescriptorKey descriptor_key;
   descriptor_key.key = 0;
   descriptor_key.is_signed = uint32_t(is_signed);
@@ -2202,6 +2261,271 @@ xenos::ClampMode D3D12TextureCache::NormalizeClampMode(xenos::ClampMode clamp_mo
     return xenos::ClampMode::kMirrorClampToEdge;
   }
   return clamp_mode;
+}
+
+uint32_t D3D12TextureCache::ExchangeRedBlueInSwizzle(uint32_t host_swizzle) {
+  uint32_t exchanged_swizzle = 0;
+  for (uint32_t i = 0; i < 4; ++i) {
+    uint32_t component = (host_swizzle >> (3 * i)) & 0b111;
+    if (component == xenos::XE_GPU_TEXTURE_SWIZZLE_R) {
+      component = xenos::XE_GPU_TEXTURE_SWIZZLE_B;
+    } else if (component == xenos::XE_GPU_TEXTURE_SWIZZLE_B) {
+      component = xenos::XE_GPU_TEXTURE_SWIZZLE_R;
+    }
+    exchanged_swizzle |= component << (3 * i);
+  }
+  return exchanged_swizzle;
+}
+
+uint32_t D3D12TextureCache::GetBindingDescriptorHostSwizzle(const TextureBinding& binding) {
+  // Textures direct resolves write are never separate signed versions.
+  const D3D12Texture* texture = static_cast<const D3D12Texture*>(binding.texture);
+  return (texture && texture->rb_exchanged()) ? ExchangeRedBlueInSwizzle(binding.host_swizzle)
+                                              : binding.host_swizzle;
+}
+
+bool D3D12TextureCache::IsDirectResolveFormat(xenos::TextureFormat format) {
+  switch (format) {
+    // Copied from render targets of the same host format.
+    case xenos::TextureFormat::k_8_8_8_8:
+    case xenos::TextureFormat::k_2_10_10_10:
+    // Written by the render target cache's conversion shader, then copied
+    // (resolve_direct_hdr_depth).
+    case xenos::TextureFormat::k_16_16_16_16_FLOAT:
+    case xenos::TextureFormat::k_24_8_FLOAT:
+      return true;
+    default:
+      return false;
+  }
+}
+
+void D3D12TextureCache::GetDirectResolveLevels(
+    const D3D12Texture& texture, bool mip_chains,
+    std::vector<std::pair<uint32_t, uint32_t>>& levels_out) const {
+  levels_out.clear();
+  const TextureKey key = texture.key();
+  if (key.dimension != xenos::DataDimension::k2DOrStacked || key.depth_or_array_size_minus_1 ||
+      key.signed_separate || key.scaled_resolve || !key.tiled ||
+      !IsDirectResolveFormat(key.format)) {
+    return;
+  }
+  const texture_util::TextureGuestLayout& layout = texture.guest_layout();
+  if (layout.packed_level == 0 || (key.mip_max_level && !mip_chains)) {
+    return;
+  }
+  if (key.base_page) {
+    levels_out.emplace_back(uint32_t(key.base_page), 0);
+  }
+  if (key.mip_page) {
+    for (uint32_t level = 1; level <= key.mip_max_level && level < layout.packed_level; ++level) {
+      const uint32_t offset = layout.mip_offsets_bytes[level];
+      if (!(offset & 0xFFF)) {
+        levels_out.emplace_back(uint32_t(key.mip_page) + (offset >> 12), level);
+      }
+    }
+  }
+}
+
+bool D3D12TextureCache::PrepareDirectResolve(const draw_util::ResolveInfo& resolve_info,
+                                             uint32_t width, uint32_t height,
+                                             bool& only_dependents_out) {
+  direct_resolve_targets_.clear();
+  only_dependents_out = false;
+  if (IsDrawResolutionScaled() || !width || !height) {
+    return false;
+  }
+  const reg::RB_COPY_DEST_INFO dest_info = resolve_info.copy_dest_info;
+  xenos::TextureFormat texture_format;
+  switch (dest_info.copy_dest_format) {
+    case xenos::ColorFormat::k_8_8_8_8:
+      texture_format = xenos::TextureFormat::k_8_8_8_8;
+      break;
+    case xenos::ColorFormat::k_2_10_10_10:
+      texture_format = xenos::TextureFormat::k_2_10_10_10;
+      break;
+    case xenos::ColorFormat::k_16_16_16_16_FLOAT:
+      texture_format = xenos::TextureFormat::k_16_16_16_16_FLOAT;
+      break;
+    default:
+      // Depth resolves store their (unnamed in ColorFormat) depth format.
+      if (uint32_t(dest_info.copy_dest_format) != uint32_t(xenos::TextureFormat::k_24_8_FLOAT)) {
+        return false;
+      }
+      texture_format = xenos::TextureFormat::k_24_8_FLOAT;
+      break;
+  }
+  if (!IsDirectResolveFormat(texture_format) || dest_info.copy_dest_exp_bias ||
+      dest_info.copy_dest_array || (resolve_info.copy_dest_base & 0xFFF)) {
+    return false;
+  }
+  const bool rb_swap = dest_info.copy_dest_swap != 0;
+  const uint32_t dest_x = uint32_t(resolve_info.copy_dest_coordinate_info.offset_x_div_8)
+                          << xenos::kResolveAlignmentPixelsLog2;
+  const uint32_t dest_y = uint32_t(resolve_info.copy_dest_coordinate_info.offset_y_div_8)
+                          << xenos::kResolveAlignmentPixelsLog2;
+  const uint32_t dest_pitch = uint32_t(resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32)
+                              << 5;
+  const uint32_t bytes_per_texel = FormatInfo::Get(texture_format)->bits_per_pixel / 8;
+  // Textures made of the destination, or, with none there, the base level of
+  // the textures the previous direct resolve wrote, if the destination is a
+  // row further down in them (tile rows of 32 for tiled textures).
+  std::vector<std::pair<D3D12Texture*, uint32_t>> continued;
+  uint32_t continued_rows = 0;
+  const std::vector<std::pair<D3D12Texture*, uint32_t>>* candidates = nullptr;
+  auto candidates_it =
+      direct_resolve_candidates_.find((resolve_info.copy_dest_base & 0x1FFFFFFF) >> 12);
+  if (candidates_it != direct_resolve_candidates_.end()) {
+    candidates = &candidates_it->second;
+  } else {
+    const uint32_t dest_address = resolve_info.copy_dest_base & 0x1FFFFFFF;
+    for (const DirectResolveTarget& last : direct_resolve_last_targets_) {
+      if (last.level) {
+        continue;
+      }
+      const TextureKey key = last.texture->key();
+      const uint32_t base_address = uint32_t(key.base_page) << 12;
+      const uint32_t row_pitch = last.texture->guest_layout().base.row_pitch_bytes;
+      const uint32_t row_group = row_pitch * (key.tiled ? 32 : 1);
+      if (!row_group || dest_address <= base_address || (dest_address - base_address) % row_group) {
+        continue;
+      }
+      const uint32_t rows = (dest_address - base_address) / row_pitch;
+      if (rows >= key.GetHeight() || (!continued.empty() && rows != continued_rows)) {
+        continue;
+      }
+      continued_rows = rows;
+      continued.emplace_back(last.texture, 0);
+    }
+    if (continued.empty()) {
+      return false;
+    }
+    candidates = &continued;
+  }
+  for (const std::pair<D3D12Texture*, uint32_t>& candidate : *candidates) {
+    D3D12Texture* texture = candidate.first;
+    const uint32_t level = candidate.second;
+    const TextureKey key = texture->key();
+    const texture_util::TextureGuestLayout& layout = texture->guest_layout();
+    const texture_util::TextureGuestLayout::Level& level_layout =
+        level ? layout.mips[level] : layout.base;
+    const uint32_t level_width = std::max(key.GetWidth() >> level, uint32_t(1));
+    const uint32_t level_height = std::max(key.GetHeight() >> level, uint32_t(1));
+    const uint32_t target_y = dest_y + continued_rows;
+    if (key.format != texture_format ||
+        uint32_t(key.endianness) != uint32_t(dest_info.copy_dest_endian) ||
+        level_layout.row_pitch_bytes != dest_pitch * bytes_per_texel || dest_x >= level_width ||
+        target_y >= level_height) {
+      continue;
+    }
+    DirectResolveTarget target;
+    target.texture = texture;
+    target.level = level;
+    target.x = dest_x;
+    target.y = target_y;
+    target.width = std::min(width, level_width - dest_x);
+    target.height = std::min(height, level_height - target_y);
+    const bool whole_level =
+        !dest_x && !target_y && target.width == level_width && target.height == level_height;
+    if (key.mip_max_level) {
+      // One level of several: the others must hold valid data. Red and blue
+      // are exchanged (or not) for the whole resource; a resolve of the whole
+      // base level may change that, on the assumption that the game makes
+      // the smaller levels from it next (a mip chain rendered every frame).
+      if (texture->outdated_mask() ||
+          (texture->rb_exchanged() != rb_swap && !(whole_level && !level))) {
+        continue;
+      }
+    } else if (!whole_level && (texture->outdated_mask() || texture->rb_exchanged() != rb_swap)) {
+      // The rest of the texture must hold valid data in the same red / blue
+      // order.
+      continue;
+    }
+    direct_resolve_targets_.push_back(target);
+  }
+  if (direct_resolve_targets_.empty()) {
+    return false;
+  }
+  direct_resolve_rb_swap_ = rb_swap;
+  // Anything else holding data loaded from this memory needs the memory
+  // written (which makes it reload).
+  bool only_dependents =
+      GetTexturesWatchingRange(resolve_info.copy_dest_extent_start,
+                               resolve_info.copy_dest_extent_length, direct_resolve_watchers_);
+  for (const std::pair<Texture*, bool>& watcher : direct_resolve_watchers_) {
+    bool is_target = false;
+    for (const DirectResolveTarget& target : direct_resolve_targets_) {
+      is_target |= target.texture == watcher.first;
+    }
+    only_dependents &= is_target;
+  }
+  only_dependents_out = only_dependents;
+  return true;
+}
+
+void D3D12TextureCache::CommitDirectResolve(const draw_util::ResolveInfo& resolve_info,
+                                            ID3D12Resource* source, DXGI_FORMAT resolve_format,
+                                            uint32_t source_x, uint32_t source_y,
+                                            bool invalidate_others) {
+  if (direct_resolve_targets_.empty()) {
+    return;
+  }
+  if (invalidate_others) {
+    shared_memory().InvalidateWatchesInRange(resolve_info.copy_dest_extent_start,
+                                             resolve_info.copy_dest_extent_length);
+  }
+  const bool resolve = resolve_format != DXGI_FORMAT_UNKNOWN;
+  const D3D12_RESOURCE_STATES dest_state =
+      resolve ? D3D12_RESOURCE_STATE_RESOLVE_DEST : D3D12_RESOURCE_STATE_COPY_DEST;
+  for (const DirectResolveTarget& target : direct_resolve_targets_) {
+    D3D12Texture& texture = *target.texture;
+    texture.MarkAsUsed();
+    command_processor_.PushTransitionBarrier(texture.resource(),
+                                             texture.SetResourceState(dest_state), dest_state);
+  }
+  command_processor_.SubmitBarriers();
+  DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
+  bool descriptors_changed = false;
+  for (const DirectResolveTarget& target : direct_resolve_targets_) {
+    D3D12Texture& texture = *target.texture;
+    if (resolve) {
+      D3D12_RECT source_rect;
+      source_rect.left = LONG(source_x);
+      source_rect.top = LONG(source_y);
+      source_rect.right = LONG(source_x + target.width);
+      source_rect.bottom = LONG(source_y + target.height);
+      command_list.D3DResolveSubresourceRegion(texture.resource(), target.level, target.x, target.y,
+                                               source, 0, source_rect, resolve_format,
+                                               D3D12_RESOLVE_MODE_AVERAGE);
+    } else {
+      D3D12_TEXTURE_COPY_LOCATION location_dest;
+      location_dest.pResource = texture.resource();
+      location_dest.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+      location_dest.SubresourceIndex = target.level;
+      D3D12_TEXTURE_COPY_LOCATION location_source;
+      location_source.pResource = source;
+      location_source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+      location_source.SubresourceIndex = 0;
+      D3D12_BOX source_box;
+      source_box.left = source_x;
+      source_box.top = source_y;
+      source_box.front = 0;
+      source_box.right = source_x + target.width;
+      source_box.bottom = source_y + target.height;
+      source_box.back = 1;
+      command_list.D3DCopyTextureRegion(&location_dest, target.x, target.y, 0, &location_source,
+                                        &source_box);
+    }
+    if (texture.rb_exchanged() != direct_resolve_rb_swap_) {
+      texture.set_rb_exchanged(direct_resolve_rb_swap_);
+      descriptors_changed = true;
+    }
+    // Outdated before, or made so by the write to memory: up to date now.
+    MakeTextureUpToDateAndWatch(texture);
+  }
+  if (descriptors_changed) {
+    ResetTextureBindings();
+  }
+  direct_resolve_last_targets_ = direct_resolve_targets_;
 }
 
 }  // namespace rex::graphics::d3d12

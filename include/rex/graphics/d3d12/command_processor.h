@@ -68,6 +68,9 @@ class D3D12CommandProcessor : public CommandProcessor {
     return deferred_command_list_;
   }
 
+  // Whether deferred commands that need ID3D12GraphicsCommandList1 are executed.
+  bool IsCommandList1Available() const { return command_list_1_ != nullptr; }
+
   uint64_t GetCurrentSubmission() const { return submission_current_; }
   uint64_t GetCompletedSubmission() const { return submission_completed_; }
 

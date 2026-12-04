@@ -93,9 +93,12 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   // Performs the resolve to a shared memory area according to the current
   // register values, and also clears the render targets if needed. Must be in a
   // frame for calling.
+  // memory_copy_required: the resolved data is going to be read back from the
+  // shared memory buffer, so a direct resolve to textures can't replace the
+  // copy to memory.
   bool Resolve(const memory::Memory& memory, D3D12SharedMemory& shared_memory,
                D3D12TextureCache& texture_cache, uint32_t& written_address_out,
-               uint32_t& written_length_out);
+               uint32_t& written_length_out, bool memory_copy_required = true);
 
   // For host render targets.
 
@@ -761,6 +764,30 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   uint64_t direct_resolve_attempt_count_ = 0;
   uint64_t direct_resolve_success_count_ = 0;
   uint64_t direct_resolve_fallback_count_ = 0;
+
+  // resolve_direct_hdr_depth: a compute shader converts the render target the
+  // way the path through EDRAM and memory would (2:10:10:10 float samples
+  // quantized to 7e3 and averaged; depth encoded as 20e4 and decoded again)
+  // into a scratch texture, which the texture cache copies into the textures.
+  enum DirectConvertMode : uint32_t { kDirectConvertHdr, kDirectConvertDepth };
+  static constexpr uint32_t kDirectConvertTextureSize = 1280;
+  // Creates the scratch texture of the mode if needed.
+  bool EnsureDirectConvertTexture(uint32_t mode);
+  // Records the conversion of width x height pixels at source_x, source_y;
+  // host_sample_1 < 0 for one sample. Returns the scratch texture (in the copy
+  // source state, its barrier pushed), or nullptr.
+  ID3D12Resource* RunDirectConvert(uint32_t mode, D3D12RenderTarget& source, uint32_t source_x,
+                                   uint32_t source_y, uint32_t width, uint32_t height,
+                                   int32_t host_sample_0, int32_t host_sample_1);
+  ID3D12RootSignature* direct_convert_root_signature_ = nullptr;
+  // [mode][multisampled], null if failed to create.
+  ID3D12PipelineState* direct_convert_pipelines_[2][2] = {};
+  struct DirectConvertTexture {
+    ID3D12Resource* resource = nullptr;
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    bool failed = false;
+  };
+  DirectConvertTexture direct_convert_textures_[2];
 
   // Parameter 0 - 2 root constants (red, green).
   ID3D12RootSignature* uint32_rtv_clear_root_signature_ = nullptr;
