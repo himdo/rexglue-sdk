@@ -158,7 +158,7 @@ class FrameLimiter::VblankClock {
   std::condition_variable cv_;
 };
 
-bool FrameLimiter::PaceToVblank(int frames_per_second, int offset_ms) {
+bool FrameLimiter::PaceToVblank(int frames_per_second, int offset_ms, bool exact_only) {
   if (vblank_clock_failed_)
     return false;
   if (!vblank_clock_)
@@ -172,8 +172,14 @@ bool FrameLimiter::PaceToVblank(int frames_per_second, int offset_ms) {
     return false;  // Still starting: software clock meanwhile.
   // Refreshes per swap: 1 for a frame limit equal to the refresh rate, 2 for
   // half of it.
-  uint64_t per_swap =
-      uint64_t(std::max(1L, std::lround(vblank_clock_->refresh_hz() / double(frames_per_second))));
+  double refreshes =
+      frames_per_second > 0 ? vblank_clock_->refresh_hz() / double(frames_per_second) : 1.0;
+  uint64_t per_swap = uint64_t(std::max(1L, std::lround(refreshes)));
+  // A limit above the refresh rate is capped to it; one between two divisors
+  // (60 on a 144 Hz display) can't be paced on the vblank without changing it.
+  if (exact_only && refreshes > 1.0 && std::abs(refreshes - double(per_swap)) > 0.05) {
+    return false;
+  }
   uint64_t target = vblank_seen_ + per_swap;
   uint64_t count = vblank_clock_->count();
   // Wait until enough vblanks have passed since the last swap; a late frame
@@ -191,7 +197,7 @@ bool FrameLimiter::PaceToVblank(int frames_per_second, int offset_ms) {
   return true;
 }
 #else
-bool FrameLimiter::PaceToVblank(int, int) {
+bool FrameLimiter::PaceToVblank(int, int, bool) {
   return false;
 }
 #endif

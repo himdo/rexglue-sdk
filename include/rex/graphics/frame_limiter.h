@@ -26,8 +26,15 @@ class FrameLimiter {
   // Falls back to the software clock when no output can be waited on, and
   // always on non-Windows platforms.
   // vblank_offset_ms: release the swap this long after the vblank.
-  void Pace(int frames_per_second, bool vblank_sync = false, int vblank_offset_ms = 0) {
-    if (vblank_sync && frames_per_second > 0 && PaceToVblank(frames_per_second, vblank_offset_ms)) {
+  // vsync: also pace on the vblank (at most one swap per refresh when
+  // frames_per_second is 0), but only where the vblank can honour the limit
+  // exactly (the refresh rate or 1/N of it); otherwise the software clock keeps
+  // applying frames_per_second as before.
+  void Pace(int frames_per_second, bool vblank_sync = false, int vblank_offset_ms = 0,
+            bool vsync = false) {
+    const bool limit_on_vblank = vblank_sync && frames_per_second > 0;
+    if ((limit_on_vblank && PaceToVblank(frames_per_second, vblank_offset_ms, false)) ||
+        (vsync && !limit_on_vblank && PaceToVblank(frames_per_second, vblank_offset_ms, true))) {
       rate_ = 0;
       return;
     }
@@ -58,7 +65,10 @@ class FrameLimiter {
   using Clock = std::chrono::steady_clock;
   void WaitUntil(Clock::time_point deadline);
   // Returns false if vblank sync isn't available (the caller then falls back).
-  bool PaceToVblank(int frames_per_second, int offset_ms);
+  // exact_only: also return false, without waiting, when frames_per_second
+  // isn't the refresh rate or 1/N of it. 0 frames_per_second means one swap per
+  // refresh.
+  bool PaceToVblank(int frames_per_second, int offset_ms, bool exact_only);
 #ifdef _WIN32
   class VblankClock;
   std::unique_ptr<VblankClock> vblank_clock_;
