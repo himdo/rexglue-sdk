@@ -63,7 +63,11 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/user_module.h>
 
-REXCVAR_DEFINE_BOOL(vsync, true, "GPU", "Enable vertical sync");
+REXCVAR_DEFINE_BOOL(vsync, true, "GPU",
+                    "Enable vertical sync. On Windows, guest swaps also wait for the display's "
+                    "real vertical blank (at most one per refresh, or per N refreshes when "
+                    "frame_limit is 1/N of the refresh rate); a frame_limit that isn't keeps "
+                    "the software clock.");
 
 REXCVAR_DEFINE_INT32(frame_limit, 0, "GPU",
                      "Host guest-frame swap limit in FPS (0 = unlimited). "
@@ -1978,7 +1982,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
     // With frame_limit_at_vdswap the game thread is paced in VdSwap instead.
     if (!REXCVAR_GET(frame_limit_at_vdswap)) {
       frame_limiter_.Pace(REXCVAR_GET(frame_limit), REXCVAR_GET(frame_limit_vblank_sync),
-                          REXCVAR_GET(frame_limit_vblank_offset_ms));
+                          REXCVAR_GET(frame_limit_vblank_offset_ms), REXCVAR_GET(vsync));
     }
   }
   LogGuestFrameTiming();
