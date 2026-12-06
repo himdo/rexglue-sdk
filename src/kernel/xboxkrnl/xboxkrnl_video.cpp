@@ -506,9 +506,9 @@ void VdSwap_entry(mapped_void buffer_ptr,      // ptr into primary ringbuffer
   // the GPU. The cvars are defined in the GPU plugin, hence the registry query.
   if (REXCVAR_QUERY(bool, frame_limit_at_vdswap)) {
     static rex::graphics::FrameLimiter vdswap_limiter;
-    vdswap_limiter.Pace(REXCVAR_QUERY(int32_t, frame_limit),
-                        REXCVAR_QUERY(bool, frame_limit_vblank_sync),
-                        REXCVAR_QUERY(int32_t, frame_limit_vblank_offset_ms));
+    vdswap_limiter.Pace(
+        REXCVAR_QUERY(int32_t, frame_limit), REXCVAR_QUERY(bool, frame_limit_vblank_sync),
+        REXCVAR_QUERY(int32_t, frame_limit_vblank_offset_ms), REXCVAR_QUERY(bool, vsync));
   }
 }
 
