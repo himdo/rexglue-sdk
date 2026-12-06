@@ -55,6 +55,10 @@ REXCVAR_DECLARE(bool, mrt_edram_used_range_clamp_to_min);
 REXCVAR_DECLARE(bool, direct_host_resolve);
 REXCVAR_DECLARE(bool, edram_forward_4x_clears);
 REXCVAR_DECLARE(bool, edram_skip_layout_mismatch_transfers);
+REXCVAR_DECLARE(int32_t, resolve_direct_to_texture);
+REXCVAR_DECLARE(bool, resolve_direct_mip_chains);
+REXCVAR_DECLARE(int32_t, resolve_direct_skip_memory);
+REXCVAR_DECLARE(bool, resolve_direct_hdr_depth);
 
 // GPU Enhancements
 REXCVAR_DECLARE(std::string, pixel_shader_constant_overrides);

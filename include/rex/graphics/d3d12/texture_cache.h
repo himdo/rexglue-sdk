@@ -24,6 +24,7 @@
 #include <rex/graphics/pipeline/texture/cache.h>
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/register_file.h>
+#include <rex/graphics/util/draw.h>
 #include <rex/graphics/xenos.h>
 #include <rex/ui/d3d12/d3d12_api.h>
 #include <rex/ui/d3d12/d3d12_provider.h>
@@ -162,6 +163,32 @@ class D3D12TextureCache final : public TextureCache {
                                      uint32_t* width_unscaled_out = nullptr,
                                      uint32_t* height_unscaled_out = nullptr);
 
+  // Direct resolves (cvar resolve_direct_to_texture): instead of going through
+  // the EDRAM buffer, guest memory and a texture load, a resolve of a color
+  // render target (or, converted by the render target cache, of 2:10:10:10
+  // float color or float24 depth) is copied straight into the host textures
+  // whose data it replaces.
+  //
+  // Collects the textures made of the resolve's destination (address, size,
+  // format - whether up to date or not: games resolve to the same memory in
+  // several formats within a frame) that the resolve of a width x height
+  // rectangle can be written to directly. False if there are none.
+  // only_dependents_out: no other texture currently holds data loaded from
+  // the destination memory, so the copy to memory may be skipped.
+  bool PrepareDirectResolve(const draw_util::ResolveInfo& resolve_info, uint32_t width,
+                            uint32_t height, bool& only_dependents_out);
+  // Copies the rectangle at source_x, source_y of the source (already in the
+  // copy source state, or, if resolve_format is not DXGI_FORMAT_UNKNOWN, in
+  // the resolve source state, its barrier pushed) to the prepared textures and
+  // makes them up to date. With resolve_format, the samples of the
+  // multisampled source are averaged in that format.
+  // invalidate_others: the destination memory was not written although other
+  // textures hold data loaded from it - they become outdated (and reload what
+  // the memory held before if used again).
+  void CommitDirectResolve(const draw_util::ResolveInfo& resolve_info, ID3D12Resource* source,
+                           DXGI_FORMAT resolve_format, uint32_t source_x, uint32_t source_y,
+                           bool invalidate_others);
+
  protected:
   bool IsSignedVersionSeparateForFormat(TextureKey key) const override;
   bool IsScaledResolveSupportedForFormat(TextureKey key) const override;
@@ -253,6 +280,17 @@ class D3D12TextureCache final : public TextureCache {
 
     ID3D12Resource* resource() const { return resource_.Get(); }
 
+    // Whether the resource holds red and blue exchanged compared to what a
+    // load from guest memory would give (a direct resolve of a red/blue-
+    // swapping resolve copies the render target as it is); descriptors
+    // exchange them back.
+    bool rb_exchanged() const { return rb_exchanged_; }
+    void set_rb_exchanged(bool rb_exchanged) { rb_exchanged_ = rb_exchanged; }
+
+    // Listed in D3D12TextureCache::direct_resolve_candidates_.
+    bool direct_resolve_candidate() const { return direct_resolve_candidate_; }
+    void set_direct_resolve_candidate() { direct_resolve_candidate_ = true; }
+
     D3D12_RESOURCE_STATES SetResourceState(D3D12_RESOURCE_STATES new_state) {
       D3D12_RESOURCE_STATES old_state = resource_state_;
       resource_state_ = new_state;
@@ -272,6 +310,8 @@ class D3D12TextureCache final : public TextureCache {
     Microsoft::WRL::ComPtr<ID3D12Resource> resource_;
     D3D12_RESOURCE_STATES resource_state_;
     std::unique_ptr<D3D12Texture> texture_3d_as_2d_;
+    bool rb_exchanged_ = false;
+    bool direct_resolve_candidate_ = false;
 
     // For bindful - indices in the non-shader-visible descriptor cache for
     // copying to the shader-visible heap (much faster than recreating, which,
@@ -451,6 +491,42 @@ class D3D12TextureCache final : public TextureCache {
   }
 
   xenos::ClampMode NormalizeClampMode(xenos::ClampMode clamp_mode) const;
+
+  // The host swizzle with red and blue exchanged.
+  static uint32_t ExchangeRedBlueInSwizzle(uint32_t host_swizzle);
+  // The host swizzle the descriptors of the texture of the binding use (see
+  // D3D12Texture::rb_exchanged).
+  static uint32_t GetBindingDescriptorHostSwizzle(const TextureBinding& binding);
+
+  // Direct resolves.
+  struct DirectResolveTarget {
+    D3D12Texture* texture;
+    uint32_t level;
+    uint32_t x, y, width, height;
+  };
+  // The (page of the level's data, level) pairs of the mip levels of the
+  // texture that a direct resolve can write: whole levels of 2D textures in
+  // the formats handled, stored on their own at a page boundary. mip_chains:
+  // also for textures with several levels (resolve_direct_mip_chains).
+  void GetDirectResolveLevels(const D3D12Texture& texture, bool mip_chains,
+                              std::vector<std::pair<uint32_t, uint32_t>>& levels_out) const;
+  // Whether direct resolves can write textures of this guest format.
+  static bool IsDirectResolveFormat(xenos::TextureFormat format);
+  // Textures of formats direct resolves can write, by the page of their
+  // levels (added when first loaded, removed when destroyed).
+  std::unordered_map<uint32_t, std::vector<std::pair<D3D12Texture*, uint32_t>>>
+      direct_resolve_candidates_;
+  std::vector<std::pair<Texture*, bool>> direct_resolve_watchers_;
+  std::vector<DirectResolveTarget> direct_resolve_targets_;
+  bool direct_resolve_rb_swap_ = false;
+  // The targets of the last committed direct resolve: a resolve to memory
+  // further down in the same texture (the second tile of a frame drawn in two
+  // tiles) has no texture of its own at its address, and continues these.
+  std::vector<DirectResolveTarget> direct_resolve_last_targets_;
+  // A texture loaded from memory had red and blue exchanged by an earlier
+  // direct resolve: its descriptors changed, so the bindings must be made
+  // again.
+  bool direct_resolve_rebind_needed_ = false;
 
   static const HostFormat host_formats_[64];
 
