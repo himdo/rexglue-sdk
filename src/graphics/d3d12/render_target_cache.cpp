@@ -15,6 +15,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <iterator>
 #include <memory>
@@ -24,6 +25,7 @@
 
 #include <rex/assert.h>
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/graphics/d3d12/command_processor.h>
 #include <rex/graphics/d3d12/deferred_command_list.h>
 #include <rex/graphics/d3d12/render_target_cache.h>
@@ -48,6 +50,13 @@ REXCVAR_DEFINE_STRING(render_target_path_d3d12, "", "GPU/D3D12",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_BOOL(native_stencil_value_output, true, "GPU", "Enable native stencil value output");
+
+REXCVAR_DEFINE_BOOL(rt_pipeline_prewarm, false, "GPU/D3D12",
+                    "Record the render targets and the internal pipelines (EDRAM ownership "
+                    "transfers, render target dumps) that the render target cache creates in the "
+                    "shader storage, and create the recorded ones when the game starts instead of "
+                    "on first use, where creating them causes a hitch.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex::graphics::d3d12 {
 
@@ -961,7 +970,118 @@ bool D3D12RenderTargetCache::Initialize() {
   return true;
 }
 
+namespace {
+// One record per render target or internal pipeline created during a session,
+// appended to the storage file (rt_pipeline_prewarm).
+struct InternalPipelineRecord {
+  uint32_t type;
+  uint32_t version;
+  uint64_t key;
+};
+static_assert(sizeof(InternalPipelineRecord) == 16);
+constexpr uint32_t kInternalPipelineRecordVersion = 2;
+}  // namespace
+
+void D3D12RenderTargetCache::InitializeInternalPipelineStorage(
+    const std::filesystem::path& storage_root, uint32_t title_id) {
+  ShutdownInternalPipelineStorage();
+  if (!REXCVAR_GET(rt_pipeline_prewarm) || GetPath() != Path::kHostRenderTargets) {
+    return;
+  }
+  const std::filesystem::path path = storage_root / fmt::format("{:08X}.rtp.d3d12.bin", title_id);
+
+  std::vector<InternalPipelineRecord> records;
+  if (FILE* file = rex::filesystem::OpenFile(path, "rb")) {
+    InternalPipelineRecord record;
+    while (std::fread(&record, sizeof(record), 1, file) == 1) {
+      if (record.version == kInternalPipelineRecordVersion) {
+        records.push_back(record);
+      }
+    }
+    std::fclose(file);
+  }
+  // A key may be recorded more than once (if its render target or pipeline
+  // failed to be created in an earlier session, or if render targets were
+  // destroyed and created again).
+  std::sort(records.begin(), records.end(),
+            [](const InternalPipelineRecord& a, const InternalPipelineRecord& b) {
+              return a.type != b.type ? a.type < b.type : a.key < b.key;
+            });
+  records.erase(std::unique(records.begin(), records.end(),
+                            [](const InternalPipelineRecord& a, const InternalPipelineRecord& b) {
+                              return a.type == b.type && a.key == b.key;
+                            }),
+                records.end());
+
+  // The file is opened for appending only after this, so what is created here
+  // is not recorded again.
+  uint32_t pipelines_created = 0;
+  uint32_t render_targets_created = 0;
+  for (const InternalPipelineRecord& record : records) {
+    switch (InternalPipelineType(record.type)) {
+      case InternalPipelineType::kTransfer: {
+        TransferShaderKey key;
+        key.key = uint32_t(record.key);
+        if (size_t(key.mode) < size_t(TransferMode::kCount) && GetOrCreateTransferPipelines(key)) {
+          ++pipelines_created;
+        }
+      } break;
+      case InternalPipelineType::kDump: {
+        DumpPipelineKey key;
+        key.key = uint32_t(record.key);
+        if (GetOrCreateDumpPipeline(key)) {
+          ++pipelines_created;
+        }
+      } break;
+      case InternalPipelineType::kRenderTarget: {
+        RenderTargetKey key;
+        key.key = uint32_t(record.key);
+        if (!key.IsEmpty() && key.pitch_tiles_at_32bpp && GetOrCreateRenderTargetForPrewarm(key)) {
+          ++render_targets_created;
+        }
+      } break;
+      default:
+        break;
+    }
+  }
+  if (!records.empty()) {
+    REXGPU_INFO(
+        "D3D12RenderTargetCache: Created {} internal pipelines and {} render targets from the "
+        "storage",
+        pipelines_created, render_targets_created);
+  }
+
+  internal_pipeline_storage_file_ = rex::filesystem::OpenFile(path, "ab");
+  if (!internal_pipeline_storage_file_) {
+    REXGPU_WARN(
+        "D3D12RenderTargetCache: Failed to open the internal pipeline storage file {} for "
+        "writing",
+        rex::path_to_utf8(path));
+  }
+}
+
+void D3D12RenderTargetCache::ShutdownInternalPipelineStorage() {
+  if (internal_pipeline_storage_file_) {
+    std::fclose(internal_pipeline_storage_file_);
+    internal_pipeline_storage_file_ = nullptr;
+  }
+}
+
+void D3D12RenderTargetCache::RecordInternalPipeline(InternalPipelineType type, uint32_t key) {
+  if (!internal_pipeline_storage_file_) {
+    return;
+  }
+  InternalPipelineRecord record;
+  record.type = uint32_t(type);
+  record.version = kInternalPipelineRecordVersion;
+  record.key = key;
+  std::fwrite(&record, sizeof(record), 1, internal_pipeline_storage_file_);
+  std::fflush(internal_pipeline_storage_file_);
+}
+
 void D3D12RenderTargetCache::Shutdown(bool from_destructor) {
+  ShutdownInternalPipelineStorage();
+
   hdr_frontbuffer_.Reset();
   hdr_frontbuffers_retired_.clear();
   hdr_frontbuffer_valid_ = false;
@@ -2020,6 +2140,7 @@ RenderTargetCache::RenderTarget* D3D12RenderTargetCache::CreateRenderTarget(Rend
   }
   device->CreateShaderResourceView(resource.Get(), &srv_desc, descriptor_srv.GetHandle());
 
+  RecordInternalPipeline(InternalPipelineType::kRenderTarget, key.key);
   return new D3D12RenderTarget(key, resource.Get(), std::move(descriptor_draw),
                                std::move(descriptor_load_separate), std::move(descriptor_srv),
                                std::move(descriptor_srv_stencil), resource_state);
@@ -4088,7 +4209,9 @@ ID3D12PipelineState* const* D3D12RenderTargetCache::GetOrCreateTransferPipelines
   // not very important since everything can be derived from the bindings and
   // outputs in a debugger).
 
-  if (!pipelines) {
+  if (pipelines) {
+    RecordInternalPipeline(InternalPipelineType::kTransfer, key.key);
+  } else {
     // Stencil bit copying uses only the stencil SRV for depth / stencil source,
     // can't use srv_index_depth for checking.
     const char* source_format_name =
@@ -5828,6 +5951,7 @@ ID3D12PipelineState* D3D12RenderTargetCache::GetOrCreateDumpPipeline(DumpPipelin
     std::u16string pipeline_name = rex::string::to_utf16(
         fmt::format("RT Dump {} {}xMSAA", format_name, uint32_t(1) << uint32_t(key.msaa_samples)));
     pipeline->SetName(reinterpret_cast<LPCWSTR>(pipeline_name.c_str()));
+    RecordInternalPipeline(InternalPipelineType::kDump, key.key);
   } else {
     REXGPU_ERROR(
         "D3D12RenderTargetCache: Failed to create a render target dumping "

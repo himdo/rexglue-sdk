@@ -589,7 +589,6 @@ class RenderTargetCache {
 
   DrawExtentEstimator& draw_extent_estimator() { return draw_extent_estimator_; }
 
-
   // Direct3D 9 on the Xbox 360 clears a surface by drawing a rectangle through
   // a 4x multisampled view of the same EDRAM memory (four samples written per
   // pixel). Finds the host render target that currently owns the memory under
@@ -619,6 +618,11 @@ class RenderTargetCache {
   xenos::ColorRenderTargetFormat GetColorKeyFormat(xenos::ColorRenderTargetFormat format) const {
     return GetColorResourceFormat(format);
   }
+  // Creates a render target ahead of its first use (rt_pipeline_prewarm).
+  RenderTarget* GetOrCreateRenderTargetForPrewarm(RenderTargetKey key) {
+    return GetOrCreateRenderTarget(key);
+  }
+
  private:
   const RegisterFile& register_file_;
   uint32_t draw_resolution_scale_x_;
