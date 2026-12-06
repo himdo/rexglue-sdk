@@ -15,7 +15,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <unordered_map>
@@ -54,6 +56,13 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
 
   bool Initialize();
   void Shutdown(bool from_destructor = false);
+
+  // rt_pipeline_prewarm: creates the render targets and internal pipelines
+  // recorded in <storage_root>/<title ID>.rtp.d3d12.bin in earlier sessions,
+  // and keeps the file open to record the ones created later.
+  void InitializeInternalPipelineStorage(const std::filesystem::path& storage_root,
+                                         uint32_t title_id);
+  void ShutdownInternalPipelineStorage();
 
   void CompletedSubmissionUpdated();
   void BeginSubmission();
@@ -668,6 +677,15 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
 
   ID3D12PipelineState* GetOrCreateDumpPipeline(DumpPipelineKey key);
   ID3D12PipelineState* GetOrCreateDirectResolvePipeline(DirectResolvePipelineKey key);
+
+  // rt_pipeline_prewarm: render targets and internal pipelines created during
+  // a session, recorded to be created up front in the next one.
+  enum class InternalPipelineType : uint32_t {
+    kTransfer = 1,
+    kDump = 2,
+    kRenderTarget = 3,
+  };
+  void RecordInternalPipeline(InternalPipelineType type, uint32_t key);
   bool TryResolveCopyDirectly(const draw_util::ResolveInfo& resolve_info,
                               draw_util::ResolveCopyShaderIndex copy_shader,
                               bool draw_resolution_scaled);
@@ -788,6 +806,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     bool failed = false;
   };
   DirectConvertTexture direct_convert_textures_[2];
+  // rt_pipeline_prewarm record file, null if not recording.
+  FILE* internal_pipeline_storage_file_ = nullptr;
 
   // Parameter 0 - 2 root constants (red, green).
   ID3D12RootSignature* uint32_rtv_clear_root_signature_ = nullptr;
