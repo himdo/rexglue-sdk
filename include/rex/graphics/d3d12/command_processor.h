@@ -698,6 +698,15 @@ class D3D12CommandProcessor : public CommandProcessor {
     uint64_t submission;
   };
   std::deque<PendingOcclusionQuery> occlusion_queries_pending_;
+  // Ended queries whose results haven't been resolved into the readback buffer
+  // yet: one run of consecutive host indices. Resolving each query on its own
+  // makes the GPU wait for every query's draws to finish (hundreds of times a
+  // frame in Fable II), so the run is resolved with one ResolveQueryData when
+  // it breaks and before the submission ends. The results are only read once
+  // the submission has completed, so this doesn't delay them.
+  uint32_t occlusion_resolve_first_ = 0;
+  uint32_t occlusion_resolve_count_ = 0;
+  void FlushOcclusionQueryResolves();
   struct VertexBufferState {
     uint32_t address = UINT32_MAX;
     uint32_t size = UINT32_MAX;

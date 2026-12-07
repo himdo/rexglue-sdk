@@ -222,9 +222,15 @@ bool D3D12CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffe
   if (query.valid && query.measurable && submission_open_) {
     deferred_command_list_.D3DEndQuery(occlusion_query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION,
                                        query.host_index);
-    deferred_command_list_.D3DResolveQueryData(
-        occlusion_query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, query.host_index, 1,
-        occlusion_query_readback_.Get(), sizeof(uint64_t) * query.host_index);
+    // Resolved later together with the queries next to it.
+    if (occlusion_resolve_count_ &&
+        occlusion_resolve_first_ + occlusion_resolve_count_ != query.host_index) {
+      FlushOcclusionQueryResolves();
+    }
+    if (!occlusion_resolve_count_) {
+      occlusion_resolve_first_ = query.host_index;
+    }
+    ++occlusion_resolve_count_;
     occlusion_queries_pending_.push_back(
         PendingOcclusionQuery{sample_count_addr, query.host_index, submission_current_});
     CountFrameEvent(g_frame_events.occlusion_measured);
@@ -3633,6 +3639,7 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
       active_occlusion_query_.measurable = false;
       CountFrameEvent(g_frame_events.occlusion_split);
     }
+    FlushOcclusionQueryResolves();
 
     pipeline_cache_->EndSubmission();
 
@@ -5086,6 +5093,7 @@ ID3D12Resource* D3D12CommandProcessor::RequestReadbackBuffer(uint32_t size) {
 bool D3D12CommandProcessor::InitializeOcclusionQueryResources() {
   active_occlusion_query_ = {};
   occlusion_queries_pending_.clear();
+  occlusion_resolve_count_ = 0;
   occlusion_query_cursor_ = 0;
   occlusion_query_resources_available_ = false;
   occlusion_query_heap_.Reset();
@@ -5184,8 +5192,22 @@ void D3D12CommandProcessor::DisableHostOcclusionQueries() {
     active_occlusion_query_ = {};
   }
   occlusion_queries_pending_.clear();
+  occlusion_resolve_count_ = 0;
   occlusion_query_cursor_ = 0;
   occlusion_query_resources_available_ = false;
+}
+
+void D3D12CommandProcessor::FlushOcclusionQueryResolves() {
+  if (!occlusion_resolve_count_) {
+    return;
+  }
+  if (occlusion_query_heap_ && occlusion_query_readback_ && submission_open_) {
+    deferred_command_list_.D3DResolveQueryData(
+        occlusion_query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, occlusion_resolve_first_,
+        occlusion_resolve_count_, occlusion_query_readback_.Get(),
+        sizeof(uint64_t) * occlusion_resolve_first_);
+  }
+  occlusion_resolve_count_ = 0;
 }
 
 void D3D12CommandProcessor::DeliverCompletedOcclusionQueries() {
