@@ -33,6 +33,14 @@
 
 namespace rex::system {
 
+// SendTo() below, and Bind() and Connect(), pass an N_XSOCKADDR_IN to the
+// socket calls as a sockaddr. That only holds while the two agree, member for
+// member.
+static_assert(sizeof(N_XSOCKADDR_IN) == sizeof(sockaddr_in));
+static_assert(offsetof(N_XSOCKADDR_IN, sin_family) == offsetof(sockaddr_in, sin_family));
+static_assert(offsetof(N_XSOCKADDR_IN, sin_port) == offsetof(sockaddr_in, sin_port));
+static_assert(offsetof(N_XSOCKADDR_IN, sin_addr) == offsetof(sockaddr_in, sin_addr));
+
 XSocket::XSocket(KernelState* kernel_state) : XObject(kernel_state, kObjectType) {}
 
 XSocket::XSocket(KernelState* kernel_state, uint64_t native_handle)
@@ -196,9 +204,12 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
   int ret = recvfrom(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
                      (sockaddr*)&nfrom, &nfromlen);
   if (from) {
+    // sin_addr and sin_port are rex::be members: assigning a host-order value
+    // stores it in the network order the guest reads back, so both have to be
+    // converted, not just the address.
     from->sin_family = nfrom.sin_family;
-    from->sin_addr = ntohl(nfrom.sin_addr.s_addr);  // BE <- BE
-    from->sin_port = nfrom.sin_port;
+    from->sin_addr = ntohl(nfrom.sin_addr.s_addr);
+    from->sin_port = ntohs(nfrom.sin_port);
     std::memset(from->x_sin_zero, 0, sizeof(from->x_sin_zero));
   }
 
@@ -226,15 +237,14 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_
   }
   */
 
-  sockaddr_in nto;
-  if (to) {
-    nto.sin_addr.s_addr = to->sin_addr;
-    nto.sin_family = to->sin_family;
-    nto.sin_port = to->sin_port;
-  }
-
+  // N_XSOCKADDR_IN is laid out exactly like a native sockaddr_in and its
+  // sin_port and sin_addr are rex::be members, so the bytes it holds are
+  // already in network order -- which is why Bind() and Connect() hand it to
+  // the socket call unchanged, and why this does the same. Copying the members
+  // across one at a time instead reads them back in host order, and the
+  // destination arrives byte-reversed: 127.0.0.1:1001 as 1.0.0.127:59651.
   return sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
-                to ? (sockaddr*)&nto : nullptr, to_len);
+                to ? reinterpret_cast<sockaddr*>(to) : nullptr, to_len);
 }
 
 bool XSocket::QueuePacket(uint32_t src_ip, uint16_t src_port, const uint8_t* buf, size_t len) {
