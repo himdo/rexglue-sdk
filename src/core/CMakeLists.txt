@@ -105,6 +105,13 @@ elseif(UNIX)
     target_link_libraries(rexcore PRIVATE pthread rt dl)
 endif()
 
+# Linux message boxes go through SDL3 (src/core/system_posix.cpp); the SDL3
+# target is defined by thirdparty/, which the top-level CMakeLists adds before
+# src/core.
+if(LINUX)
+    target_link_libraries(rexcore PRIVATE SDL3::SDL3)
+endif()
+
 target_link_libraries(rexcore
     PUBLIC
         fmt::fmt
