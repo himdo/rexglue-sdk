@@ -206,6 +206,7 @@ rex_set_swap_color_grade
 ?Resume@XThread@system@rex@@QEAAIPEAI@Z
 ?RunMainMessageLoop@SDLWindowedAppContext@ui@rex@@QEAAHXZ
 ?SameLine@ImGui@@YAXMM@Z
+?Shutdown@Runtime@rex@@QEAAXXZ
 ?Seek@filesystem@rex@@YA_NPEAU_iobuf@@_JH@Z
 ?Separator@ImGui@@YAXXZ
 ?SetActiveCallback@InputSystem@input@rex@@QEAAXV?$function@$$A6A_NXZ@std@@@Z
