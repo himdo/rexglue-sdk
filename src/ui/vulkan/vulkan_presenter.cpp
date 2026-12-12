@@ -464,8 +464,8 @@ bool VulkanPresenter::CaptureGuestOutput(RawImage& image_out) {
     uint32_t guest_output_mailbox_index;
     std::unique_lock<std::mutex> guest_output_consumer_lock(
         ConsumeGuestOutput(guest_output_mailbox_index, nullptr, nullptr));
-    if (guest_output_mailbox_index != UINT32_MAX) {
-      assert_true(guest_output_images_[guest_output_mailbox_index].ever_successfully_refreshed);
+    if (guest_output_mailbox_index != UINT32_MAX &&
+        guest_output_images_[guest_output_mailbox_index].ever_successfully_refreshed) {
       guest_output_image = guest_output_images_[guest_output_mailbox_index].image;
     }
     // Incremented the reference count of the guest output image - safe to leave
@@ -1664,7 +1664,14 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
         guest_output_mailbox_index, &guest_output_properties, &guest_output_paint_config));
     if (guest_output_mailbox_index != UINT32_MAX) {
       assert_true(guest_output_images_[guest_output_mailbox_index].ever_successfully_refreshed);
-      guest_output_image = guest_output_images_[guest_output_mailbox_index].image;
+      // The guest posts blank (never-rendered) mailbox frames while it boots;
+      // such an image has undefined contents and reads back white on some
+      // drivers, which showed as a white flash over the swapchain's black
+      // clear at startup. Present the black clear instead until the guest has
+      // actually drawn into the image at least once.
+      if (guest_output_images_[guest_output_mailbox_index].ever_successfully_refreshed) {
+        guest_output_image = guest_output_images_[guest_output_mailbox_index].image;
+      }
     }
     // Incremented the reference count of the guest output image - safe to leave
     // the consumer critical section now as everything here either will be using
