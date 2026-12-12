@@ -143,3 +143,17 @@ if(REXGLUE_ENABLE_PERF_COUNTERS)
     target_compile_definitions(rexcore PUBLIC
         $<$<NOT:$<CONFIG:Release>>:REXGLUE_ENABLE_PERF_COUNTERS>)
 endif()
+
+
+
+
+
+
+# Startup white-screen fix (see docs/fix/release_white_screen): inlining in
+# rexcore and rexruntime at -O1+ delays the guest's first video by 10-40 s on
+# Linux (the -O0 debug runtime starts in 2-4 s). Both targets must be
+# inlined together to trigger it; -fno-inline keeps the fast startup while
+# every other -O3 pass stays on. MSVC is left alone (the delay was only
+# observed with clang).
+target_compile_options(rexcore PRIVATE
+    $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fno-inline>)
