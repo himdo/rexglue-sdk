@@ -22,7 +22,6 @@
 #include <rex/ui/presenter.h>
 #include <rex/ui/window.h>
 // Game-repo startup timing log (relative: this file is in the SDK tree).
-#include "../../../../src/core/fable2_startup_log.h"
 
 #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
 #include <ffx_api/ffx_api.h>
@@ -434,13 +433,6 @@ void Presenter::OnSurfaceResizeFromUIThread() {
 }
 
 void Presenter::PaintFromUIThread(bool force_paint) {
-  // Startup timing: the first host paint is the first content on screen.
-  // (fable2_startup_log.h from the game repo; see docs when committed.)
-  static bool startup_first_paint = false;
-  if (!startup_first_paint) {
-    startup_first_paint = true;
-    fable2::startup::MarkAbs("first host paint (Presenter::PaintFromUIThread)");
-  }
   // If there is no surface, this will be a no-op, nothing outdated, nothing to
   // paint. However, an explicit monitor check is needed because UI framerate
   // limiting may be tied to signals from the OS for the monitor - but painting
@@ -584,14 +576,6 @@ bool Presenter::RefreshGuestOutput(
   writable_properties.is_8bpc = false;
   bool is_active = writable_properties.IsActive();
   if (is_active) {
-    // Startup timing: the first ACTIVE guest render frame - the first frame
-    // with actual content (see fable2_startup_log.h).
-    static bool startup_first_active_guest_frame = false;
-    if (!startup_first_active_guest_frame) {
-      startup_first_active_guest_frame = true;
-      fable2::startup::MarkAbs(
-          "first ACTIVE guest frame (Presenter::RefreshGuestOutput)");
-    }
     if (!RefreshGuestOutputImpl(guest_output_mailbox_writable_, frontbuffer_width,
                                 frontbuffer_height, refresher, writable_properties.is_8bpc)) {
       // If failed to refresh, don't send the currently writable image to the

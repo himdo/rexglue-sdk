@@ -12,8 +12,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
-// Game-repo startup timing log (relative: this file is in the SDK tree).
-#include "../../../../../src/core/fable2_startup_log.h"
 #include <cstdint>
 #include <cmath>
 #include <cstring>
@@ -2279,15 +2277,6 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   {
     const VulkanDevice::Queue::Acquisition queue_acquisition =
         vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
-    // Startup timing: present counts (see fable2_startup_log.h).
-    static uint32_t startup_present_count = 0;
-    if (++startup_present_count == 1 || startup_present_count == 60 ||
-        startup_present_count == 300) {
-      char buf[64];
-      std::snprintf(buf, sizeof buf,
-                    "present #%u (vkQueuePresentKHR)", startup_present_count);
-      fable2::startup::MarkAbs(buf);
-    }
     present_result = dfn.vkQueuePresentKHR(queue_acquisition.queue(), &present_info);
   }
   if (present_result == VK_SUCCESS || present_result == VK_SUBOPTIMAL_KHR) {
