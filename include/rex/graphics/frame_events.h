@@ -16,6 +16,9 @@ struct FrameEvents {
   // Reuploads skipped because the data was unchanged (content fingerprints).
   std::atomic<uint64_t> texture_loads_skipped{0};
   std::atomic<uint64_t> upload_bytes_skipped{0};
+  // Texture loads during which the CPU wrote to the texture's memory again
+  // (texture_recheck_after_load).
+  std::atomic<uint64_t> texture_loads_raced{0};
   // Texture loads of data the GPU wrote (resolves, memexport).
   std::atomic<uint64_t> texture_loads_gpu_written{0};
   // Render target ownership transfers (copies between host render targets

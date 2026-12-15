@@ -159,6 +159,29 @@ bool SharedMemory::IsRangeGpuWritten(uint32_t start, uint32_t length) const {
   return false;
 }
 
+bool SharedMemory::IsRangeValid(uint32_t start, uint32_t length) {
+  if (!length || start >= kBufferSize) {
+    return true;
+  }
+  length = std::min(length, kBufferSize - start);
+  const uint32_t page_first = start >> page_size_log2_;
+  const uint32_t page_last = (start + length - 1) >> page_size_log2_;
+  auto global_lock = global_critical_region_.Acquire();
+  for (uint32_t i = page_first >> 6; i <= page_last >> 6; ++i) {
+    uint64_t needed = UINT64_MAX;
+    if (i == page_first >> 6) {
+      needed &= ~((uint64_t(1) << (page_first & 63)) - 1);
+    }
+    if (i == page_last >> 6 && (page_last & 63) != 63) {
+      needed &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
+    }
+    if ((system_page_flags_valid_[i] & needed) != needed) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool SharedMemory::GetRangeContentHash(uint32_t start, uint32_t length,
                                        uint64_t& hash_out) const {
   if (!length || start >= kBufferSize || page_content_hashes_.empty()) {
