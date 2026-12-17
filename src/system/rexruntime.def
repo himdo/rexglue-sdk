@@ -12,7 +12,7 @@ EXPORTS
 ??0SettingsDialog@ui@rex@@QEAA@PEAVImGuiDrawer@12@Vpath@filesystem@std@@@Z
 ??0SingleLayoutDescriptorSetPool@vulkan@ui@rex@@QEAA@PEBVVulkanDevice@123@IIPEBUVkDescriptorPoolSize@@PEAUVkDescriptorSetLayout_T@@@Z
 ??0StringBuffer@string@rex@@QEAA@_K@Z
-??0VulkanUploadBufferPool@vulkan@ui@rex@@QEAA@PEBVVulkanDevice@123@I_K@Z
+??0VulkanUploadBufferPool@vulkan@ui@rex@@QEAA@PEBVVulkanDevice@123@I_K1@Z
 ??0XHostThread@system@rex@@QEAA@PEAVKernelState@12@IIV?$function@$$A6AHXZ@std@@@Z
 ??1D3D12DescriptorHeapPool@d3d12@ui@rex@@QEAA@XZ
 ??1ImGuiDialog@ui@rex@@UEAA@XZ
@@ -258,6 +258,7 @@ rex_set_swap_color_grade
 ?mutex@global_critical_region@thread@rex@@SAAEAVrecursive_mutex@std@@XZ
 ?page_size@memory@rex@@YA_KXZ
 ?path_to_utf8@rex@@YA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@AEBVpath@filesystem@3@@Z
+?set_current_thread_name@thread@rex@@YAXV?$basic_string_view@DU?$char_traits@D@std@@@std@@@Z
 ?set_name@XThread@system@rex@@QEAAXV?$basic_string_view@DU?$char_traits@D@std@@@std@@@Z
 ?title_id@KernelState@system@rex@@QEBAIXZ
 ?to_string@StringBuffer@string@rex@@QEAA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@XZ
