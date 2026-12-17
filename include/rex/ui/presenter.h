@@ -184,7 +184,11 @@ struct RawImage {
 class Presenter {
  public:
   // Host presents so far (guest output and UI repaints), for diagnostics such
-  // as comparing against the guest frame rate (log_guest_fps).
+  // as comparing against the guest frame rate (log_guest_fps). Paints a gate
+  // skipped (the vsync present gate, the host frame limit, the guest-vblank
+  // pacer) are not counted: this is the rate the presentation engine actually
+  // saw, which is what a "host FPS" reading should show. With vsync on it is
+  // the monitor refresh rate, not refresh + guest frames.
   uint64_t present_count() const { return present_count_.load(std::memory_order_relaxed); }
 
   // May be actually called on the UI thread even if statically_from_ui_thread
@@ -395,6 +399,14 @@ class Presenter {
   enum class PaintResult {
     kPresented,
     kPresentedSuboptimal,
+    // A present gate (VsyncPresentGateAllows, HostFrameLimitAllows or
+    // GuestVblankPaceAllows) skipped this paint, so no Present/vkQueuePresent
+    // ran: the surface keeps showing the last presented frame. Reported like a
+    // success by the backends (nothing failed, and the continuous UI repaint
+    // presents the fresh content on the next allowed paint) but not counted in
+    // present_count() - a caller measuring the host frame rate must not count
+    // paints the presentation engine never saw.
+    kPresentSkipped,
     // Refused for internal reasons or a host API side failure, but still may
     // try to present without resetting the graphics provider in the future.
     kNotPresented,

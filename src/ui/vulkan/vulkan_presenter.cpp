@@ -1550,8 +1550,10 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
       RequestUIPaintFromUIThread();
     }
     // The swapchain keeps showing the last presented image until a later
-    // paint presents the fresh content.
-    return PaintResult::kPresented;
+    // paint presents the fresh content. kPresentSkipped (not kPresented): no
+    // image went to the presentation engine, so present_count() - and anything
+    // reading it as "host FPS" - must not count this paint.
+    return PaintResult::kPresentSkipped;
   }
 
   // Begin the submission in place of the one not currently potentially used on

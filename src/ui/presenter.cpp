@@ -1519,6 +1519,10 @@ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
   assert_false(execute_ui_drawers && !is_in_ui_thread_paint_);
   assert_true(surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable);
   PaintResult result = PaintAndPresentImpl(execute_ui_drawers);
+  // Only paints that reached the presentation engine count: kPresentSkipped is
+  // a gate (vsync, host frame limit, guest-vblank pacer) that kept this paint
+  // off the screen, so counting it would make a "host FPS" reading read
+  // (refresh rate + guest frames) instead of the rate actually presented.
   if (result == PaintResult::kPresented || result == PaintResult::kPresentedSuboptimal) {
     present_count_.fetch_add(1, std::memory_order_relaxed);
   }

@@ -1156,19 +1156,19 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
     // happens on the next vblank at the latest while any UI drawer is active
     // (the continuous UI repaint is requested after every draw). This keeps
     // the host present rate capped at the monitor refresh rate.
-    return PaintResult::kPresented;
+    return PaintResult::kPresentSkipped;
   }
   if (!HostFrameLimitAllows()) {
     // Over the `host_frame_limit` cap. While a UI drawer is active, the next
     // vblank repaint presents the fresh content once a slot opens.
-    return PaintResult::kPresented;
+    return PaintResult::kPresentSkipped;
   }
   if (!GuestVblankPaceAllows()) {
     // The `pace_to_guest_vblank` cvar is enabled: at most one present per
     // guest-refresh interval, so the game runs at its native guest vblank
     // framerate. The swap chain keeps showing the last presented frame until
     // the next allowed present.
-    return PaintResult::kPresented;
+    return PaintResult::kPresentSkipped;
   }
   // Present as soon as possible, without waiting for vsync (the host refresh
   // rate may be something like 144 Hz, which is not a multiple of the common
