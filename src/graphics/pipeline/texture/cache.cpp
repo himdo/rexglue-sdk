@@ -541,7 +541,11 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
       const uint64_t raced =
           g_frame_events.texture_loads_raced.fetch_add(1, std::memory_order_relaxed) + 1;
       const bool recheck = REXCVAR_GET(texture_recheck_after_load);
-      if (raced <= 50 || !(raced % 1000)) {
+      // Small textures race often and are logged sparingly. A texture 256
+      // texels or more on a side, such as a font's glyph texture, is logged
+      // every time, so the one that matters is never past the cap.
+      const bool large = texture_key.GetWidth() >= 256 || texture_key.GetHeight() >= 256;
+      if (large || raced <= 50 || !(raced % 1000)) {
         REXGPU_INFO(
             "Texture written by the CPU while loading ({} so far): base {:08X}, {}x{}, {}, {}",
             raced, uint32_t(texture_key.base_page) << 12, texture_key.GetWidth(),
