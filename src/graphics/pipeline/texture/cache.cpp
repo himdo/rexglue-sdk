@@ -28,6 +28,13 @@
 #include <rex/logging.h>
 #include <rex/math.h>
 
+REXCVAR_DEFINE_BOOL(texture_recheck_after_load, true, "GPU",
+                    "When the CPU writes to a texture's memory while the texture is being loaded "
+                    "from it, load the texture again in the next draw using it. Without this, "
+                    "the write is missed and the texture stays out of date (missing or garbled "
+                    "letters in Fable II's pub games)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_INT32(texture_cache_memory_limit_render_to_texture, 24, "GPU",
                      "Texture cache memory limit for render-to-texture (MB)")
     .range(1, 256)
@@ -521,7 +528,37 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
   // resolves as well to detect when the CPU wants to reuse the memory for a
   // regular texture or a vertex buffer, and thus the scaled resolve version is
   // not up to date anymore.
-  texture.MakeUpToDateAndWatch(global_critical_region_.Acquire());
+  {
+    // The check and the watch must be in one critical region, so that a write
+    // is either seen by the check or caught by the watch.
+    auto global_lock = global_critical_region_.Acquire();
+    if (WasWrittenDuringLoad(pending_load)) {
+      // The write made the pages writable and invalid when the texture had no
+      // watch to fire, so nothing else would report it, nor the writes that
+      // follow it to the same pages. Leave the texture outdated. This draw can
+      // use what was loaded: the data it needs was written before the guest
+      // submitted it.
+      const uint64_t raced =
+          g_frame_events.texture_loads_raced.fetch_add(1, std::memory_order_relaxed) + 1;
+      const bool recheck = REXCVAR_GET(texture_recheck_after_load);
+      // Small textures race often and are logged sparingly. A texture 256
+      // texels or more on a side, such as a font's glyph texture, is logged
+      // every time, so the one that matters is never past the cap.
+      const bool large = texture_key.GetWidth() >= 256 || texture_key.GetHeight() >= 256;
+      if (large || raced <= 50 || !(raced % 1000)) {
+        REXGPU_INFO(
+            "Texture written by the CPU while loading ({} so far): base {:08X}, {}x{}, {}, {}",
+            raced, uint32_t(texture_key.base_page) << 12, texture_key.GetWidth(),
+            texture_key.GetHeight(), FormatInfo::Get(texture_key.format)->name,
+            recheck ? "will load it again" : "NOT loading it again");
+      }
+      if (recheck) {
+        texture_became_outdated_.store(true, std::memory_order_release);
+        return true;
+      }
+    }
+    texture.MakeUpToDateAndWatch(global_lock);
+  }
   texture.LogAction("Loaded");
 
   return true;
@@ -965,6 +1002,17 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
   COUNT_profile_set("gpu/texture_cache/textures", textures_.size());
   texture->LogAction("Created");
   return texture;
+}
+
+bool TextureCache::WasWrittenDuringLoad(const PendingTextureLoad& pending_load) {
+  const Texture& texture = *pending_load.texture;
+  const TextureKey& texture_key = texture.key();
+  return (pending_load.load_base &&
+          !shared_memory().IsRangeValid(texture_key.base_page << 12,
+                                        uint32_t(texture.GetGuestBaseSize()))) ||
+         (pending_load.load_mips &&
+          !shared_memory().IsRangeValid(texture_key.mip_page << 12,
+                                        uint32_t(texture.GetGuestMipsSize())));
 }
 
 bool TextureCache::LoadTextureData(Texture& texture) {
