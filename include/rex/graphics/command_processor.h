@@ -306,6 +306,9 @@ class CommandProcessor {
   // pipelines created).
   uint64_t fps_log_events_last_[4] = {};
   uint64_t fps_log_worst_events_[4] = {};
+  // g_frame_events totals (texture loads, bytes uploaded, shader translations,
+  // pipelines created) at the previous swap, for the frame recorder's rows.
+  uint64_t recorder_events_last_[4] = {};
   system::object_ref<system::XHostThread> worker_thread_;
 
   std::queue<std::function<void()>> pending_fns_;

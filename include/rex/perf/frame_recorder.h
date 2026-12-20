@@ -10,6 +10,12 @@
  *     that holds the last few thousand frames.
  *   - On request the rows are copied out and written to a CSV file on another
  *     thread, so a stutter that already happened can still be looked at.
+ *   - A reader that keeps a cursor can also take only the rows it hasn't seen
+ *     yet (rex_frame_recorder_read), for example once a second to write a
+ *     log of a whole session.
+ *   - The caller that ends a frame can pass in what the host did during it
+ *     (textures loaded, memory uploaded, shaders and pipelines made), so a
+ *     slow frame can be matched with its likely cause.
  *
  * Times are exclusive: a section nested in another one is not counted in the
  * outer one. A section still open when a frame ends is counted in the frame
@@ -78,6 +84,35 @@ struct FrameSummary {
   float zone_calls_mean[kFrameZoneCount];
 };
 
+// Host work done during one frame. The GPU plugin keeps these counters, so it
+// passes them in when it ends the frame (rex_frame_recorder_end_frame_events).
+struct FrameEventCounts {
+  uint32_t texture_loads;        // textures loaded from guest memory
+  uint32_t upload_kb;            // guest memory copied to the GPU, in KB
+  uint32_t shader_translations;  // guest shaders translated
+  uint32_t pipelines_created;    // host pipelines created
+};
+
+// One recorded frame, as rex_frame_recorder_read copies it out.
+struct FrameRecord {
+  uint64_t index;     // frame number, counted from 0 since the last reset
+  uint64_t end_us;    // when the frame ended, since the first recorded frame
+  uint32_t frame_us;  // guest swap to guest swap
+  uint32_t self_us;   // section time on the thread that ended the frame
+  uint32_t zone_us[kFrameZoneCount];
+  uint32_t zone_calls[kFrameZoneCount];
+  FrameEventCounts events;  // all 0 when the frame was ended without them
+};
+
+// Where a reader of rex_frame_recorder_read is. Start from a zeroed cursor:
+// the first read then begins with the oldest frame still held. After a reset
+// the next read starts again from the oldest frame held.
+struct FrameRecorderCursor {
+  uint64_t next;        // internal: rows written before the next one to read
+  uint64_t generation;  // internal: which run of the recorder `next` belongs to
+  uint64_t dropped;     // frames that were overwritten before this reader took them
+};
+
 }  // namespace rex::perf
 
 extern "C" {
@@ -94,6 +129,15 @@ const char* rex_frame_zone_name(uint32_t zone);
 
 // Ends the current frame. Call from one thread, at the guest swap.
 void rex_frame_recorder_end_frame();
+// The same, with what the host did during the frame (null for none).
+void rex_frame_recorder_end_frame_events(const rex::perf::FrameEventCounts* events);
+
+// Copies the frames recorded since `cursor` last read, oldest first, into
+// `out`, at most `max_frames` of them, and moves the cursor past them. Returns
+// the number copied: call again while it returns `max_frames`. Frames the ring
+// overwrote before they were read are added to cursor->dropped.
+uint32_t rex_frame_recorder_read(rex::perf::FrameRecorderCursor* cursor,
+                                 rex::perf::FrameRecord* out, uint32_t max_frames);
 
 // Writes the recorded frames, oldest first, to a CSV file at `path_utf8`.
 // With `wait` 0 the file is written on its own thread and the call returns at
