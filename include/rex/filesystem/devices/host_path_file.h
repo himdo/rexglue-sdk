@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <memory>
 #include <span>
 #include <string>
 
@@ -20,6 +21,7 @@
 namespace rex::filesystem {
 
 class HostPathEntry;
+struct StreamReadCacheFile;
 
 class HostPathFile : public File {
  public:
@@ -36,6 +38,9 @@ class HostPathFile : public File {
 
  private:
   std::unique_ptr<rex::filesystem::FileHandle> file_handle_;
+  // Set when this handle's reads may use the stream read cache (see
+  // src/filesystem/devices/stream_read_cache.h); null otherwise.
+  std::unique_ptr<StreamReadCacheFile> stream_cache_file_;
 };
 
 }  // namespace rex::filesystem
