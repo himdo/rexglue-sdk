@@ -1007,6 +1007,12 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool dynamic_stencil_reference_front_update_needed_;
   bool dynamic_stencil_reference_back_update_needed_;
 
+  // The index buffer that IssueDraw bound at offset 0 in the current command
+  // buffer (vulkan_reuse_index_buffer_binding), or a null handle; reset with
+  // the other cached state of the command buffer.
+  VkBuffer bound_index_buffer_ = VK_NULL_HANDLE;
+  uint32_t bound_index_buffer_index_size_ = 0;
+
   // Currently used samplers.
   std::vector<std::pair<VulkanTextureCache::SamplerParameters, VkSampler>> current_samplers_vertex_;
   std::vector<std::pair<VulkanTextureCache::SamplerParameters, VkSampler>> current_samplers_pixel_;
