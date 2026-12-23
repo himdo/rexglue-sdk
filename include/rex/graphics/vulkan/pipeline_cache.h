@@ -388,6 +388,14 @@ class VulkanPipelineCache {
   VulkanRenderTargetCache& render_target_cache_;
   VkShaderStageFlags guest_shader_vertex_stages_;
 
+  // The driver's in-memory pipeline cache for this device
+  // (vulkan_pipeline_driver_cache), or null. Created before the creation
+  // threads start and destroyed after they are joined; Vulkan synchronizes
+  // access to it internally (created without
+  // VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT). Its contents are
+  // never written to disk.
+  VkPipelineCache driver_pipeline_cache_ = VK_NULL_HANDLE;
+
   // Temporary storage for AnalyzeUcode calls on the processor thread.
   string::StringBuffer ucode_disasm_buffer_;
   // Reusable shader translator on the command processor thread.
