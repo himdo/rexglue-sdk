@@ -110,6 +110,8 @@ void AudioSystem::WorkerThreadMain() {
                                        std::chrono::milliseconds(500));
     if (result.first == rex::thread::WaitResult::kFailed) {
       REXAPU_WARN("AudioWorker: WaitAny failed");
+      // Without a pause a persistent failure spins this thread at 100%.
+      rex::thread::Sleep(std::chrono::milliseconds(1));
       continue;
     }
 
@@ -129,8 +131,6 @@ void AudioSystem::WorkerThreadMain() {
       continue;
     }
 
-    // Number of clients pumped
-    bool pumped = false;
     if (result.first == rex::thread::WaitResult::kSuccess) {
       auto index = result.second;
 
@@ -155,18 +155,16 @@ void AudioSystem::WorkerThreadMain() {
       } else {
         REXAPU_DEBUG("AudioWorker: semaphore signaled for client {} but callback is 0", index);
       }
-
-      pumped = true;
     }
 
     if (!worker_running_) {
       break;
     }
 
-    if (!pumped) {
-      SCOPE_profile_cpu_i("apu", "Sleep");
-      rex::thread::Sleep(std::chrono::milliseconds(500));
-    }
+    // A timeout or an APC ended the wait without a client to pump. The wait
+    // itself already did the waiting, so wait again right away: any sleep
+    // here would leave a permit the device returns meanwhile unserviced for
+    // that long, and the guest would mix nothing until it ended.
   }
   worker_running_ = false;
 
