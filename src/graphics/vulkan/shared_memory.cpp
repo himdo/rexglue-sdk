@@ -33,6 +33,11 @@ REXCVAR_DEFINE_BOOL(vulkan_sparse_shared_memory, true, "GPU/Vulkan",
 REXCVAR_DEFINE_BOOL(vulkan_shared_memory_upload_first, false, "GPU/Vulkan",
                     "Upload shared memory pages not yet accessed by the GPU in the current "
                     "submission at its beginning instead of interrupting the render pass");
+REXCVAR_DEFINE_BOOL(vulkan_skip_unchanged_upload_barrier, false, "GPU/Vulkan",
+                    "With shared_memory_skip_unchanged_uploads, when none of the pages to "
+                    "upload has changed, don't end the render pass and place a transfer "
+                    "barrier for the copy that isn't made")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::vulkan {
 
@@ -326,14 +331,30 @@ bool VulkanSharedMemory::UploadRanges(
   // uploaded before all of them, in the upload command buffer, without ending
   // the render pass. Pages already accessed (rewritten by the guest between
   // two draws, for instance) must be uploaded in order.
-  bool upload_first = REXCVAR_GET(vulkan_shared_memory_upload_first);
+  const bool upload_first_enabled = REXCVAR_GET(vulkan_shared_memory_upload_first);
+  bool upload_first = upload_first_enabled;
   for (auto upload_range : upload_page_ranges) {
     for (uint32_t page = upload_range.first;
          upload_first && page < upload_range.first + upload_range.second; ++page) {
       upload_first = !(submission_accessed_pages_[page >> 6] & (uint64_t(1) << (page & 63)));
     }
   }
-  DeferredCommandBuffer* command_buffer_ptr;
+  const bool skip_unchanged = REXCVAR_GET(shared_memory_skip_unchanged_uploads);
+  // Orders the copies in the main command buffer after the earlier accesses
+  // (which ends the render pass).
+  auto begin_main_upload = [&]() -> DeferredCommandBuffer* {
+    // upload_page_ranges are sorted, use them to determine the range for the
+    // ordering barrier.
+    Use(Usage::kTransferDestination,
+        std::make_pair(upload_page_ranges.front().first << page_size_log2(),
+                       (upload_page_ranges.back().first + upload_page_ranges.back().second -
+                        upload_page_ranges.front().first)
+                           << page_size_log2()));
+    command_processor_.SubmitBarriers(true);
+    return &command_processor_.deferred_command_buffer();
+  };
+  // Null until the first copy if that is put off.
+  DeferredCommandBuffer* command_buffer_ptr = nullptr;
   if (upload_first) {
     command_buffer_ptr = &command_processor_.upload_command_buffer();
     if (!upload_first_used_) {
@@ -356,26 +377,23 @@ bool VulkanSharedMemory::UploadRanges(
       command_buffer_ptr->CmdVkPipelineBarrier(stage_mask, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
                                                nullptr, 1, &barrier, 0, nullptr);
     }
-  } else {
-    // upload_page_ranges are sorted, use them to determine the range for the
-    // ordering barrier.
-    Use(Usage::kTransferDestination,
-        std::make_pair(upload_page_ranges.front().first << page_size_log2(),
-                       (upload_page_ranges.back().first + upload_page_ranges.back().second -
-                        upload_page_ranges.front().first)
-                           << page_size_log2()));
-    command_processor_.SubmitBarriers(true);
-    command_buffer_ptr = &command_processor_.deferred_command_buffer();
+  } else if (upload_first_enabled || !skip_unchanged ||
+             !REXCVAR_GET(vulkan_skip_unchanged_upload_barrier)) {
+    command_buffer_ptr = begin_main_upload();
   }
-  DeferredCommandBuffer& command_buffer = *command_buffer_ptr;
+  // Otherwise the barrier is placed by the first copy: if every page turns out
+  // unchanged, nothing is written, and the buffer's usage stays as it was.
   uint64_t submission_current = command_processor_.GetCurrentSubmission();
   bool successful = true;
   upload_regions_.clear();
   VkBuffer upload_buffer_previous = VK_NULL_HANDLE;
   const uint32_t page_size = uint32_t(1) << page_size_log2();
-  const bool skip_unchanged = REXCVAR_GET(shared_memory_skip_unchanged_uploads);
   // Copies [run_start, run_start + run_length) pages to the GPU buffer.
   auto copy_run = [&](uint32_t run_start, uint32_t run_length) -> bool {
+    // The barrier covers the extent of all the ranges, also for the later runs.
+    if (!command_buffer_ptr) {
+      command_buffer_ptr = begin_main_upload();
+    }
     while (run_length) {
       VkBuffer upload_buffer;
       VkDeviceSize upload_buffer_offset, upload_buffer_size;
@@ -394,8 +412,9 @@ bool VulkanSharedMemory::UploadRanges(
                   upload_buffer_size);
       if (upload_buffer_previous != upload_buffer && !upload_regions_.empty()) {
         assert_true(upload_buffer_previous != VK_NULL_HANDLE);
-        command_buffer.CmdVkCopyBuffer(upload_buffer_previous, buffer_,
-                                       uint32_t(upload_regions_.size()), upload_regions_.data());
+        command_buffer_ptr->CmdVkCopyBuffer(upload_buffer_previous, buffer_,
+                                            uint32_t(upload_regions_.size()),
+                                            upload_regions_.data());
         upload_regions_.clear();
       }
       upload_buffer_previous = upload_buffer;
@@ -453,9 +472,15 @@ bool VulkanSharedMemory::UploadRanges(
   }
   if (!upload_regions_.empty()) {
     assert_true(upload_buffer_previous != VK_NULL_HANDLE);
-    command_buffer.CmdVkCopyBuffer(upload_buffer_previous, buffer_,
-                                   uint32_t(upload_regions_.size()), upload_regions_.data());
+    command_buffer_ptr->CmdVkCopyBuffer(upload_buffer_previous, buffer_,
+                                        uint32_t(upload_regions_.size()), upload_regions_.data());
     upload_regions_.clear();
+  }
+  if (!command_buffer_ptr) {
+    // Nothing was copied. Still submit the barriers that others queued, where
+    // they would have been submitted with the copy, but don't end the render
+    // pass for this alone.
+    command_processor_.SubmitBarriers(false);
   }
   return successful;
 }
