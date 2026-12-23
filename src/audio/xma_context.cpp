@@ -98,6 +98,12 @@ bool XmaContext::Work() {
   }
 
   std::lock_guard<std::mutex> lock(lock_);
+  // The check above is unlocked. A kick decodes inline on the guest thread
+  // while the worker sweeps, and a disable can land in between, so check
+  // again under the lock: never decode, or signal, one kick twice.
+  if (!is_allocated() || !is_enabled()) {
+    return false;
+  }
   set_is_enabled(false);
 
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
