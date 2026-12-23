@@ -579,6 +579,9 @@ class TextureCache {
                           PendingSharedMemoryRange* pending_ranges_out,
                           size_t& pending_range_count_out);
   bool CommitPreparedTextureLoad(const PendingTextureLoad& pending_load);
+  // Whether the CPU wrote to the memory of the parts of the texture being
+  // loaded after they were requested from the shared memory.
+  bool WasWrittenDuringLoad(const PendingTextureLoad& pending_load);
 
   void UpdateTexturesTotalHostMemoryUsage(uint64_t add, uint64_t subtract);
 

@@ -121,6 +121,12 @@ class SharedMemory {
   // statistics - read without the global critical region).
   bool IsRangeGpuWritten(uint32_t start, uint32_t length) const;
 
+  // Whether the GPU copy of every page in the range is still current: false
+  // once the CPU has written to any of them since the range was requested.
+  // Takes the global critical region. To decide on registering a watch based on
+  // the result, hold the region across both.
+  bool IsRangeValid(uint32_t start, uint32_t length);
+
  protected:
   SharedMemory(memory::Memory& memory);
   // Call in implementation-specific initialization.
