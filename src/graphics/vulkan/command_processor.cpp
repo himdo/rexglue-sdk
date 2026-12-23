@@ -51,6 +51,7 @@
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/util.h>
 
+#include "index_buffer_binding.h"
 #include "../fable2/fable2_draw_hacks.h"
 
 // Legacy backend compatibility aliases for shared readback controls.
@@ -67,6 +68,11 @@ REXCVAR_DEFINE_BOOL(vulkan_async_submit, true, "GPU/Vulkan",
 REXCVAR_DEFINE_BOOL(vulkan_skip_unused_index_address, true, "GPU/Vulkan",
                     "Don't re-upload the system constants for an index buffer address that the "
                     "draw's vertex shader doesn't read");
+REXCVAR_DEFINE_BOOL(vulkan_reuse_index_buffer_binding, false, "GPU/Vulkan",
+                    "Bind guest memory as the index buffer once, at offset 0, and select each "
+                    "draw's indices with firstIndex, instead of binding it again at the address "
+                    "of the indices for every indexed draw")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(vulkan_reuse_texture_descriptor_sets, true, "GPU/Vulkan",
                     "Reuse a texture descriptor set written earlier in the submission when a "
                     "draw needs identical contents");
@@ -4596,6 +4602,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     deferred_command_buffer_->CmdVkDraw(primitive_processing_result.host_draw_vertex_count, 1, 0, 0);
   } else {
     std::pair<VkBuffer, VkDeviceSize> index_buffer;
+    bool index_buffer_is_guest_memory = false;
     switch (primitive_processing_result.index_buffer_type) {
       case PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA:
         if (guest_dma_index_scratch_buffer.buffer() != VK_NULL_HANDLE) {
@@ -4604,6 +4611,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         } else {
           index_buffer.first = shared_memory_->buffer();
           index_buffer.second = primitive_processing_result.guest_index_base;
+          index_buffer_is_guest_memory = true;
         }
         break;
       case PrimitiveProcessor::ProcessedIndexBufferType::kHostConverted:
@@ -4619,13 +4627,25 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         assert_unhandled_case(primitive_processing_result.index_buffer_type);
         return draw_fail("unexpected_index_buffer_type");
     }
-    deferred_command_buffer_->CmdVkBindIndexBuffer(
-        index_buffer.first, index_buffer.second,
-        primitive_processing_result.host_index_format == xenos::IndexFormat::kInt16
-            ? VK_INDEX_TYPE_UINT16
-            : VK_INDEX_TYPE_UINT32);
-    deferred_command_buffer_->CmdVkDrawIndexed(primitive_processing_result.host_draw_vertex_count, 1,
-                                              0, 0, 0);
+    // This is the only index buffer binding in the guest command buffer, so
+    // bound_index_buffer_ knows what is bound since BeginSubmission.
+    const bool index_32bit =
+        primitive_processing_result.host_index_format != xenos::IndexFormat::kInt16;
+    IndexBufferBindingState<VkBuffer> index_binding{bound_index_buffer_,
+                                                    bound_index_buffer_index_size_};
+    const IndexBufferBindPlan index_bind = PlanIndexBufferBind(
+        index_binding, REXCVAR_GET(vulkan_reuse_index_buffer_binding), index_buffer_is_guest_memory,
+        index_buffer.first, index_32bit ? 4u : 2u, uint64_t(index_buffer.second),
+        primitive_processing_result.host_draw_vertex_count, uint64_t(SharedMemory::kBufferSize));
+    bound_index_buffer_ = index_binding.buffer;
+    bound_index_buffer_index_size_ = index_binding.index_size;
+    if (index_bind.bind) {
+      deferred_command_buffer_->CmdVkBindIndexBuffer(
+          index_buffer.first, VkDeviceSize(index_bind.offset),
+          index_32bit ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+    }
+    deferred_command_buffer_->CmdVkDrawIndexed(primitive_processing_result.host_draw_vertex_count,
+                                               1, index_bind.first_index, 0, 0);
   }
 
   // Invalidate textures in memexported memory and watch for changes.
@@ -5776,6 +5796,8 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     current_external_compute_pipeline_ = VK_NULL_HANDLE;
     current_guest_graphics_pipeline_layout_ = nullptr;
     current_graphics_descriptor_sets_bound_up_to_date_ = 0;
+    bound_index_buffer_ = VK_NULL_HANDLE;
+    bound_index_buffer_index_size_ = 0;
 
     primitive_processor_->BeginSubmission();
 
