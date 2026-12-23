@@ -51,6 +51,7 @@
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/util.h>
 
+#include "vertex_buffer_request_batch.h"
 #include "../fable2/fable2_draw_hacks.h"
 
 // Legacy backend compatibility aliases for shared readback controls.
@@ -117,6 +118,12 @@ REXCVAR_DEFINE_BOOL(vulkan_submit_on_primary_buffer_end, true, "GPU/Vulkan",
 REXCVAR_DEFINE_BOOL(vulkan_dynamic_rendering, true, "GPU/Vulkan",
                     "Use VK_KHR_dynamic_rendering for Vulkan GPU emulation when supported by the "
                     "device (falls back to render passes otherwise)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(vulkan_batch_vertex_buffer_requests, false, "GPU/Vulkan",
+                    "Request the vertex buffers a draw needs from guest memory together (up to "
+                    "8 at a time), so that those with changed data are uploaded with one copy "
+                    "and barrier instead of one each")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::vulkan {
@@ -4436,6 +4443,30 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   }
 
   // Ensure vertex buffers are resident.
+  VertexBufferRequestBatch vertex_buffer_requests(REXCVAR_GET(vulkan_batch_vertex_buffer_requests));
+  auto request_vertex_buffers = [&]() -> bool {
+    const uint32_t count = vertex_buffer_requests.count();
+    const std::pair<uint32_t, uint32_t> first_range =
+        count ? vertex_buffer_requests.first_range() : std::pair<uint32_t, uint32_t>();
+    const bool requested = vertex_buffer_requests.Flush(
+        [&](const std::pair<uint32_t, uint32_t>* ranges, uint32_t range_count) {
+          return shared_memory_->RequestRanges(ranges, range_count);
+        },
+        [&](uint32_t vfetch_index, uint32_t address, uint32_t size) {
+          VertexBufferState& state = vertex_buffer_states_[vfetch_index];
+          state.address = address;
+          state.size = size;
+          vertex_buffers_in_sync_[vfetch_index >> 6] |= uint64_t(1) << (vfetch_index & 63);
+        });
+    if (!requested) {
+      REXGPU_ERROR(
+          "Failed to request vertex buffer at 0x{:08X} (size {}){} in the shared "
+          "memory",
+          first_range.first, first_range.second,
+          count > 1 ? fmt::format(" and {} more", count - 1) : std::string());
+    }
+    return requested;
+  };
   const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->constant_register_map();
   for (uint32_t i = 0; i < rex::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
     uint32_t vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
@@ -4472,17 +4503,15 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
         continue;
       }
-      if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
-        REXGPU_ERROR(
-            "Failed to request vertex buffer at 0x{:08X} (size {}) in the shared "
-            "memory",
-            vfetch_constant.address << 2, vfetch_constant.size << 2);
+      // Recorded as resident once requested.
+      if (vertex_buffer_requests.Add(vfetch_index, vfetch_constant.address, vfetch_constant.size) &&
+          !request_vertex_buffers()) {
         return false;
       }
-      state.address = vfetch_constant.address;
-      state.size = vfetch_constant.size;
-      vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
     }
+  }
+  if (!request_vertex_buffers()) {
+    return false;
   }
 
   // Synchronize the memory pages backing memory scatter export streams, and
