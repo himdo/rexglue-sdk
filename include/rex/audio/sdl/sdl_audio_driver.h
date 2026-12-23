@@ -11,13 +11,11 @@
 
 #pragma once
 
-#include <mutex>
 #include <memory>
-#include <queue>
-#include <stack>
 
 #include <rex/audio/audio_driver.h>
 #include <rex/audio/clocked_audio_sink.h>
+#include <rex/audio/sdl/frame_pipe.h>
 #include <rex/thread.h>
 
 #include <SDL3/SDL.h>
@@ -50,9 +48,9 @@ class SDLAudioDriver : public AudioDriver {
   static const uint32_t channel_samples_ = 256;
   static const uint32_t frame_samples_ = frame_channels_ * channel_samples_;
   static const uint32_t frame_size_ = sizeof(float) * frame_samples_;
-  std::queue<float*> frames_queued_ = {};
-  std::stack<float*> frames_unused_ = {};
-  std::mutex frames_mutex_ = {};
+  static_assert(FramePipe::kChannelSamples == channel_samples_ &&
+                FramePipe::kChannels == frame_channels_);
+  FramePipe pipe_;
 };
 
 }  // namespace rex::audio::sdl

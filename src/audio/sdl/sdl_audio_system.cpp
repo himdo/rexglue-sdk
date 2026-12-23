@@ -32,6 +32,9 @@ void SDLAudioSystem::Initialize() {
 X_STATUS SDLAudioSystem::CreateDriver([[maybe_unused]] size_t index,
                                       rex::thread::Semaphore* semaphore, AudioDriver** out_driver) {
   assert_not_null(out_driver);
+  // A guest that waits for its permit before submitting must never find the
+  // driver's frame pipe full.
+  static_assert(FramePipe::kCapacity >= kMaximumQueuedFrames);
   auto driver = new SDLAudioDriver(memory_, semaphore);
   if (!driver->Initialize()) {
     driver->Shutdown();
