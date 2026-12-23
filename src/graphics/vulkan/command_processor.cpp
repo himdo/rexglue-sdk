@@ -51,6 +51,7 @@
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/util.h>
 
+#include "vertex_buffer_residency.h"
 #include "../fable2/fable2_draw_hacks.h"
 
 // Legacy backend compatibility aliases for shared readback controls.
@@ -791,8 +792,9 @@ void VulkanCommandProcessor::InvalidateVertexBufferResidencyRange(uint32_t first
     return;
   }
   last_vfetch = std::min(last_vfetch, uint32_t(vertex_buffer_states_.size() - 1));
-  for (uint32_t vfetch_index = first_vfetch; vfetch_index <= last_vfetch; ++vfetch_index) {
-    InvalidateVertexBufferResidency(vfetch_index);
+  // A word of bits at a time instead of bit by bit.
+  for (uint32_t word = first_vfetch >> 6; word <= last_vfetch >> 6; ++word) {
+    vertex_buffers_in_sync_[word] &= ~VertexFetchRangeWordMask(word, first_vfetch, last_vfetch);
   }
 }
 
@@ -4439,6 +4441,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->constant_register_map();
   for (uint32_t i = 0; i < rex::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
     uint32_t vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
+    // Usually every used slot is still in sync (the fetch constants were not
+    // written since the last draw): skip the word without visiting its bits.
+    // The bits are still checked one by one below otherwise.
+    if (!VertexFetchSlotsOutOfSync(vertex_buffers_in_sync_, i, vfetch_bits_remaining)) {
+      continue;
+    }
     uint32_t j;
     while (rex::bit_scan_forward(vfetch_bits_remaining, &j)) {
       vfetch_bits_remaining &= ~(uint32_t(1) << j);
