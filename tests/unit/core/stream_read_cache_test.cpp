@@ -15,7 +15,15 @@
 #include <thread>
 #include <vector>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -376,7 +384,6 @@ TEST_CASE("Stream read cache gives concurrent readers the right bytes while a fi
   CHECK(cache.GetStats().resident_bytes <= 16 * kBlock);
 }
 
-#if !defined(_WIN32)
 TEST_CASE("Stream read cache fails a read into a page it cannot write, without reading again",
           "[filesystem][stream_read_cache]") {
   FakeFile file(16 * kBlock);
@@ -389,9 +396,17 @@ TEST_CASE("Stream read cache fails a read into a page it cannot write, without r
   REQUIRE(ReadAndCheck(cache, file, id, 0, 64));  // block 0 is now resident
   REQUIRE(ReadAndCheck(cache, file, id, 0, 64));  // guarded copy works for a hit
 
+#if defined(_WIN32)
+  SYSTEM_INFO info;
+  GetSystemInfo(&info);
+  const size_t page = size_t(info.dwPageSize);
+  void* ro = VirtualAlloc(nullptr, page, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
+  REQUIRE(ro != nullptr);
+#else
   const size_t page = size_t(sysconf(_SC_PAGESIZE));
   void* ro = mmap(nullptr, page, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   REQUIRE(ro != MAP_FAILED);
+#endif
   const int reads = file.reads.load();
   size_t done = 123;
   const bool ok =
@@ -401,9 +416,12 @@ TEST_CASE("Stream read cache fails a read into a page it cannot write, without r
   CHECK(done == 0);
   CHECK(file.reads.load() == reads);
   CHECK(cache.GetStats().failed_copies == 1);
+#if defined(_WIN32)
+  VirtualFree(ro, 0, MEM_RELEASE);
+#else
   munmap(ro, page);
-}
 #endif
+}
 
 TEST_CASE("Stream read cache GuardedCopy copies", "[filesystem][stream_read_cache]") {
   std::vector<uint8_t> src(10000), dst(10000, 0);
