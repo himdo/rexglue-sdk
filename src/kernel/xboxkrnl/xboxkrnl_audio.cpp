@@ -13,6 +13,7 @@
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
 #include <rex/audio/audio_system.h>
+#include <rex/cvar.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/logging.h>
 #include <rex/hook.h>
@@ -20,6 +21,16 @@
 #include <rex/runtime.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xtypes.h>
+
+// The yield below is inherited from Xenia and lets a title that polls this in a
+// loop give the CPU away. Fable II instead calls it at most once per mix pass, in
+// AudioRender_UpdateAndRun_82CDABC8 just before it releases the semaphore that
+// wakes its mixing workers. A 1 us Sleep is a SwitchToThread on Windows (and a
+// short nanosleep on Linux), so on a busy machine the render thread can hand
+// away the rest of its timeslice at the worst moment, once per 5.3 ms frame.
+REXCVAR_DEFINE_BOOL(audio_volume_mask_yield, true, "Audio",
+                    "Yield the CPU in XAudioGetVoiceCategoryVolumeChangeMask. Off can reduce "
+                    "audio dropouts in titles that call it once per mix, not in a polling loop");
 
 namespace rex::kernel::xboxkrnl {
 using namespace rex::system;
@@ -32,7 +43,9 @@ u32 XAudioGetSpeakerConfig_entry(mapped_u32 config_ptr) {
 u32 XAudioGetVoiceCategoryVolumeChangeMask_entry(mapped_void driver_ptr, mapped_u32 out_ptr) {
   assert_true((driver_ptr.guest_address() & 0xFFFF0000) == 0x41550000);
 
-  rex::thread::Sleep(std::chrono::microseconds(1));
+  if (REXCVAR_GET(audio_volume_mask_yield)) {
+    rex::thread::Sleep(std::chrono::microseconds(1));
+  }
 
   // Checking these bits to see if any voice volume changed.
   // I think.

@@ -28,6 +28,15 @@ extern "C" {
 
 REXCVAR_DEFINE_BOOL(ffmpeg_verbose, false, "Audio", "Verbose FFmpeg output (debug and above)");
 
+// A kick decodes its contexts inline (see WriteRegister), and a kick is the
+// only thing that enables a context, so the sweep this wakes normally finds
+// nothing left to do. It still costs a thread wake and a pass over all 320
+// contexts per kick, and a title can kick several times per audio frame.
+REXCVAR_DEFINE_BOOL(xma_kick_wakes_worker, true, "Audio",
+                    "Wake the XMA worker to sweep every context after each kick, though the "
+                    "kick has already decoded its own contexts inline. Off saves a thread wake "
+                    "per kick");
+
 // As with normal Microsoft, there are like twelve different ways to access
 // the audio APIs. Early games use XMA*() methods almost exclusively to touch
 // decoders. Later games use XAudio*() and direct memory writes to the XMA
@@ -304,7 +313,9 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
         }
       }
     }
-    work_event_->Set();
+    if (REXCVAR_GET(xma_kick_wakes_worker)) {
+      work_event_->Set();
+    }
   } else if (r >= XmaRegister::Context0Lock && r <= XmaRegister::Context9Lock) {
     // Context lock command.
     // This requests a lock by flagging the context.
