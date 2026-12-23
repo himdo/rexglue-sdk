@@ -1329,15 +1329,18 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
             (tile_offset / edram_info.pitch_tiles) * tile_height_pixels +
             (uint32_t(resolve_info.coordinate_info.edram_offset_y_div_8)
              << xenos::kResolveAlignmentPixelsLog2);
+        // only_dependents is only used when the copy to memory may be skipped.
+        const int32_t skip_mode = REXCVAR_GET(resolve_direct_skip_memory);
+        const bool check_dependents = !memory_copy_required && skip_mode > 0;
         bool only_dependents = false;
         if (source_x + width <= rt_key.GetWidth() &&
             source_y + height <=
                 GetRenderTargetHeight(rt_key.pitch_tiles_at_32bpp, rt_key.msaa_samples) &&
-            texture_cache.PrepareDirectResolve(resolve_info, width, height, only_dependents)) {
+            texture_cache.PrepareDirectResolve(resolve_info, width, height, check_dependents,
+                                               only_dependents)) {
           direct_source = &vulkan_rt;
           direct_source_x = int32_t(source_x);
           direct_source_y = int32_t(source_y);
-          const int32_t skip_mode = REXCVAR_GET(resolve_direct_skip_memory);
           direct_skip_memory =
               !memory_copy_required && (skip_mode >= 2 || (skip_mode == 1 && only_dependents));
           direct_invalidate_others = direct_skip_memory && !only_dependents;
@@ -1442,19 +1445,21 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
           if (tile_merge_second_resolve) {
             source_y += tile_merge_.first_tile_height;
           }
+          const int32_t skip_mode = REXCVAR_GET(resolve_direct_skip_memory);
+          const bool check_dependents = !memory_copy_required && skip_mode > 0;
           bool only_dependents = false;
           if (source_x + width <= rt_key.GetWidth() &&
               source_y + height <=
                   GetRenderTargetHeight(rt_key.pitch_tiles_at_32bpp, rt_key.msaa_samples) &&
               width <= kDirectConvertImageSize && height <= kDirectConvertImageSize &&
-              texture_cache.PrepareDirectResolve(resolve_info, width, height, only_dependents)) {
+              texture_cache.PrepareDirectResolve(resolve_info, width, height, check_dependents,
+                                                 only_dependents)) {
             direct_source = &vulkan_rt;
             direct_source_x = int32_t(source_x);
             direct_source_y = int32_t(source_y);
             direct_convert_mode = mode;
             direct_convert_width = width;
             direct_convert_height = height;
-            const int32_t skip_mode = REXCVAR_GET(resolve_direct_skip_memory);
             direct_skip_memory =
                 !memory_copy_required && (skip_mode >= 2 || (skip_mode == 1 && only_dependents));
             direct_invalidate_others = direct_skip_memory && !only_dependents;

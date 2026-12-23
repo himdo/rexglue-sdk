@@ -148,9 +148,12 @@ class VulkanTextureCache final : public TextureCache {
   // several formats within a frame) that the resolve of a width x height
   // rectangle can be written to directly. False if there are none.
   // only_dependents_out: no other texture currently holds data loaded from
-  // the destination memory, so the copy to memory may be skipped.
+  // the destination memory, so the copy to memory may be skipped. Finding that
+  // out walks the watches of the destination under the global lock, so it's
+  // done only if check_dependents is true (the caller may skip the copy);
+  // otherwise only_dependents_out stays false.
   bool PrepareDirectResolve(const draw_util::ResolveInfo& resolve_info, uint32_t width,
-                            uint32_t height, bool& only_dependents_out);
+                            uint32_t height, bool check_dependents, bool& only_dependents_out);
   // Copies the rectangle at source_x, source_y of the image (already in the
   // transfer source layout, its barrier pending) to the prepared textures and
   // makes them up to date.
