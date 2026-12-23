@@ -40,6 +40,8 @@
 #include <rex/math.h>
 #include <rex/ui/vulkan/util.h>
 
+#include "edram_dump_dispatch.h"
+
 REXCVAR_DEFINE_STRING(render_target_path_vulkan, "", "GPU/Vulkan",
                       "Vulkan render target implementation path")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
@@ -55,6 +57,13 @@ REXCVAR_DEFINE_BOOL(skip_color_overwrite_transfers, false, "GPU/Vulkan",
                     "the draw that needs it is a single rectangle writing every pixel of the "
                     "copied area unconditionally (no blending, alpha test, discard, depth or "
                     "stencil test, all components written)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(vulkan_batch_edram_dumps, false, "GPU/Vulkan",
+                    "When render targets are written to the EDRAM buffer for a resolve, dump "
+                    "whole rows of tiles with one compute dispatch instead of up to three, and "
+                    "set the EDRAM and source descriptor sets and the first push constants "
+                    "with one call each")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 // DEFINE_string(
@@ -7437,6 +7446,14 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
   DumpOffsets last_offsets;
   bool pitches_bound = false, offsets_bound = false;
   bool all_pipelines_available = true;
+  const bool batch = REXCVAR_GET(vulkan_batch_edram_dumps);
+  static_assert(kDumpDescriptorSetEdram == 0 && kDumpDescriptorSetSource == 1 &&
+                kDumpDescriptorSetCount == 2);
+  static_assert(kDumpPushConstantPitches == 0 && kDumpPushConstantOffsets == 1 &&
+                kDumpPushConstantCount == 2);
+  static_assert((xenos::kEdramTileWidthSamples / 2) % kDumpSamplesPerGroupX == 0 &&
+                xenos::kEdramTileHeightSamples % kDumpSamplesPerGroupY == 0);
+  static_assert(xenos::kEdramTileCount == (1u << xenos::kEdramBaseTilesBits));
   for (const DumpInvocation& invocation : dump_invocations_) {
     const ResolveCopyDumpRectangle& rectangle = invocation.rectangle;
     auto& vulkan_rt = *static_cast<VulkanRenderTarget*>(rectangle.render_target);
@@ -7452,16 +7469,26 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
     VkPipelineLayout pipeline_layout =
         rt_key.is_depth ? dump_pipeline_layout_depth_ : dump_pipeline_layout_color_;
 
+    VkDescriptorSet source_descriptor_set = vulkan_rt.GetDescriptorSetTransferSource();
     // Only need to bind the EDRAM buffer once (relying on pipeline layout
     // compatibility).
     if (!edram_buffer_bound) {
       edram_buffer_bound = true;
-      command_buffer.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout,
-                                             kDumpDescriptorSetEdram, 1,
-                                             &edram_storage_buffer_descriptor_set_, 0, nullptr);
+      if (batch && source_descriptor_set != VK_NULL_HANDLE) {
+        // Together with the first source.
+        const VkDescriptorSet descriptor_sets[] = {edram_storage_buffer_descriptor_set_,
+                                                   source_descriptor_set};
+        command_buffer.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout,
+                                               kDumpDescriptorSetEdram, kDumpDescriptorSetCount,
+                                               descriptor_sets, 0, nullptr);
+        last_source_descriptor_set = source_descriptor_set;
+      } else {
+        command_buffer.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout,
+                                               kDumpDescriptorSetEdram, 1,
+                                               &edram_storage_buffer_descriptor_set_, 0, nullptr);
+      }
     }
 
-    VkDescriptorSet source_descriptor_set = vulkan_rt.GetDescriptorSetTransferSource();
     if (last_source_descriptor_set != source_descriptor_set) {
       last_source_descriptor_set = source_descriptor_set;
       command_buffer.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout,
@@ -7476,12 +7503,6 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
       last_pitches = pitches;
       pitches_bound = false;
     }
-    if (!pitches_bound) {
-      pitches_bound = true;
-      command_buffer.CmdVkPushConstants(pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
-                                        sizeof(uint32_t) * kDumpPushConstantPitches,
-                                        sizeof(last_pitches), &last_pitches);
-    }
 
     DumpOffsets offsets;
     offsets.source_base_tiles = rt_key.base_tiles;
@@ -7491,6 +7512,22 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
         rt_key == dump_source_shift_key_ ? dump_source_shift_tiles_ : 0;
     ResolveCopyDumpRectangle::Dispatch dispatches[ResolveCopyDumpRectangle::kMaxDispatches];
     uint32_t dispatch_count = rectangle.GetDispatches(dump_pitch, dump_row_length_used, dispatches);
+    // With a source shift, the offsets are found for each dispatch separately.
+    if (batch && !source_shift_tiles) {
+      dispatch_count = JoinEdramDumpDispatches(
+          dispatches, dispatch_count, dump_pitch,
+          draw_resolution_scale_x() *
+              (xenos::kEdramTileWidthSamples >> uint32_t(rt_key.Is64bpp())) / kDumpSamplesPerGroupX,
+          xenos::kEdramTileCount);
+    }
+    // When the offsets will be set too, set the pitches with them (they're next
+    // to each other), unless batching is off.
+    if (!pitches_bound && (!batch || offsets_bound || !dispatch_count)) {
+      pitches_bound = true;
+      command_buffer.CmdVkPushConstants(pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                        sizeof(uint32_t) * kDumpPushConstantPitches,
+                                        sizeof(last_pitches), &last_pitches);
+    }
     for (uint32_t i = 0; i < dispatch_count; ++i) {
       const ResolveCopyDumpRectangle::Dispatch& dispatch = dispatches[i];
       offsets.dispatch_first_tile = dump_base + dispatch.offset;
@@ -7521,6 +7558,15 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
       if (last_offsets != offsets) {
         last_offsets = offsets;
         offsets_bound = false;
+      }
+      if (!pitches_bound) {
+        // Put off above: the offsets aren't set either.
+        const uint32_t push_constants[] = {last_pitches.pitches, last_offsets.offsets};
+        command_buffer.CmdVkPushConstants(pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                          sizeof(uint32_t) * kDumpPushConstantPitches,
+                                          sizeof(push_constants), push_constants);
+        pitches_bound = true;
+        offsets_bound = true;
       }
       if (!offsets_bound) {
         offsets_bound = true;
