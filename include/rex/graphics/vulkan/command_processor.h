@@ -805,6 +805,11 @@ class VulkanCommandProcessor : public CommandProcessor {
 
   VkDescriptorPool shared_memory_and_edram_descriptor_pool_ = VK_NULL_HANDLE;
   VkDescriptorSet shared_memory_and_edram_descriptor_set_;
+  // A set of descriptor_set_layout_empty_ (no descriptors), from the same pool,
+  // so that vulkan_merge_descriptor_set_binds can bind it in place of the
+  // vertex texture set of a draw whose vertex shader uses no textures. Null if
+  // its allocation failed.
+  VkDescriptorSet empty_descriptor_set_ = VK_NULL_HANDLE;
 
   // Bytes 0x0...0x3FF - 256-entry gamma ramp table with B10G10R10X2 data (read
   // as R10G10B10X2 with swizzle).
@@ -1043,16 +1048,32 @@ class VulkanCommandProcessor : public CommandProcessor {
   // textures and samplers reuse them. Only valid within the submission they
   // were written in (textures they reference can't be destroyed while that
   // submission is pending).
+  // An open-addressing table per stage, emptied for a new submission by
+  // advancing the generation (no allocations once it has grown to the
+  // working size); the image infos of the entries are in a flat array.
   struct TextureDescriptorSetCacheEntry {
+    uint64_t hash;
+    uint64_t generation;  // empty unless texture_descriptor_set_cache_generation_
     VkDescriptorSetLayout layout;
-    std::vector<VkDescriptorImageInfo> image_infos;
+    uint32_t image_info_offset;
+    uint32_t image_info_count;
     VkDescriptorSet set;
   };
-  std::unordered_map<uint64_t, TextureDescriptorSetCacheEntry> texture_descriptor_set_cache_[2];
+  struct TextureDescriptorSetCache {
+    std::vector<TextureDescriptorSetCacheEntry> entries;
+    std::vector<VkDescriptorImageInfo> image_infos;
+    uint32_t count = 0;
+  };
+  TextureDescriptorSetCache texture_descriptor_set_cache_[2];
+  uint64_t texture_descriptor_set_cache_generation_ = 1;
   uint64_t texture_descriptor_set_cache_submission_ = UINT64_MAX;
+  // Index of the entry or UINT32_MAX if not in the table.
+  uint32_t FindTextureDescriptorSetCacheEntry(uint32_t stage, uint64_t hash) const;
+  // Index of the entry for the hash (new, or the one it replaces).
+  uint32_t InsertTextureDescriptorSetCacheEntry(uint32_t stage, uint64_t hash);
   // The entry of the set currently in current_graphics_descriptor_sets_ for
-  // each stage (checked first, without hashing). Map nodes are stable.
-  const TextureDescriptorSetCacheEntry* last_texture_descriptor_set_entries_[2] = {};
+  // each stage (checked first, without hashing), or UINT32_MAX.
+  uint32_t last_texture_descriptor_set_entries_[2] = {UINT32_MAX, UINT32_MAX};
   // Whether the descriptor sets currently bound to the command buffer - only
   // low bits for the descriptor set layouts that remained the same are kept
   // when changing the pipeline layout. May be out of sync with
