@@ -4436,8 +4436,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   }
 
   // Ensure vertex buffers are resident.
-  shared_memory_->BeginVertexFetch(vertex_buffers_in_sync_);
   const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->constant_register_map();
+  shared_memory_->BeginVertexFetch(vertex_buffers_in_sync_);
   for (uint32_t i = 0; i < rex::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
     uint32_t vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
     uint32_t j;
