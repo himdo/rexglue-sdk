@@ -17,8 +17,12 @@ using rex::graphics::vulkan::SelectPipelineRecords;
 namespace {
 
 // Zero stands for a bad description hash. Negative IDs require another GPU.
-bool Valid(int id) { return id != 0; }
-bool Supported(int id) { return id > 0; }
+bool Valid(int id) {
+  return id != 0;
+}
+bool Supported(int id) {
+  return id > 0;
+}
 
 }  // namespace
 
