@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 
+#include <rex/graphics/vertex_fetch_validity.h>
+
 #include <rex/assert.h>
 #include <rex/cvar.h>
 #include <rex/graphics/d3d12/command_processor.h>
@@ -334,6 +336,14 @@ bool D3D12SharedMemory::UploadRanges(
       command_list.D3DCopyBufferRegion(buffer_, run_start << page_size_log2(), upload_buffer,
                                        UINT64(upload_buffer_offset), UINT64(upload_buffer_size));
       uint32_t upload_buffer_pages = uint32_t(upload_buffer_size >> page_size_log2());
+      if (skip_unchanged) {
+        ValidateStagedPageHashes(
+            run_start, upload_buffer_pages,
+            [this](uint32_t first, uint32_t count) {
+              return IsVertexRangeResident(first << page_size_log2(), count << page_size_log2());
+            },
+            [this](uint32_t page) -> uint64_t& { return page_content_hash(page); });
+      }
       run_start += upload_buffer_pages;
       run_length -= upload_buffer_pages;
     }

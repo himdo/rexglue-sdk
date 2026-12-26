@@ -28,6 +28,7 @@ add_executable(unit_tests
 )
 
 target_sources(unit_tests PRIVATE
+    graphics/vertex_fetch_validity_test.cpp
     ${PROJECT_SOURCE_DIR}/src/rexglue/ui/ui.cpp
     ${PROJECT_SOURCE_DIR}/src/rexglue/ui/progress.cpp
 )
