@@ -438,6 +438,13 @@ void Presenter::PaintFromUIThread(bool force_paint) {
   // may still occur, for instance, if drawing to a composition surface in the
   // OS (which will still be live even if the window goes outside any monitor).
   // But a surface check still won't cause harm, for simplicity.
+#if REX_PLATFORM_WIN32
+  // Restore and expose can be the first indication that the window is back
+  // on a monitor. Do this before the early return for an absent monitor.
+  if (force_paint && surface_) {
+    UpdateSurfaceMonitorFromUIThread(false);
+  }
+#endif
   if (!InSurfaceOnMonitorFromUIThread()) {
     return;
   }
@@ -481,8 +488,19 @@ void Presenter::PaintFromUIThread(bool force_paint) {
     }
     // Try to recover from the connection becoming outdated in the previous
     // paint.
-    if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated) {
+    // A previous reconnect may have found a zero-area surface. A forced
+    // paint is a new opportunity even if the cached dimensions didn't change.
+    // Ordinary guest frames must not spin on an unavailable swapchain.
+    const bool retry_surface =
+        force_paint && surface_paint_connection_state_ ==
+                           SurfacePaintConnectionState::kUnconnectedRetryAtStateChange;
+    if (retry_surface ||
+        surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated) {
       UpdateSurfacePaintConnectionFromUIThread(nullptr, false);
+      if (retry_surface && surface_paint_connection_state_ ==
+                               SurfacePaintConnectionState::kConnectedPaintable) {
+        REXLOG_INFO("Presenter: Restored presentation after a surface interruption");
+      }
     }
     // If still paintable or recovered successfully, paint.
     if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable) {

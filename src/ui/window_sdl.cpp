@@ -532,7 +532,20 @@ void WindowSDL::HandleWindowEvent(SDL_Event& event) {
       break;
     }
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
-      OnFocusUpdate(true, destruction_receiver);
+    case SDL_EVENT_WINDOW_RESTORED:
+      if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
+        OnFocusUpdate(true, destruction_receiver);
+      } else {
+        OnRestored(destruction_receiver);
+      }
+#if REX_PLATFORM_WIN32
+      // An HWND can return at exactly its old size without a pixel-size event.
+      // Let listeners finish first. They may close or replace the window.
+      if (!destruction_receiver.IsWindowDestroyedOrStateInapplicable() && sdl_window_ &&
+          !(SDL_GetWindowFlags(sdl_window_) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN))) {
+        OnPaint(true);
+      }
+#endif
       break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
       OnFocusUpdate(false, destruction_receiver);
@@ -543,9 +556,6 @@ void WindowSDL::HandleWindowEvent(SDL_Event& event) {
       break;
     case SDL_EVENT_WINDOW_MINIMIZED:
       OnMinimized(destruction_receiver);
-      break;
-    case SDL_EVENT_WINDOW_RESTORED:
-      OnRestored(destruction_receiver);
       break;
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
       // SDL destroys nothing on its own; this is the veto point.
