@@ -11,6 +11,7 @@ add_executable(unit_tests
     core/frame_recorder_test.cpp
     core/vfs_overwrite_test.cpp
     graphics/hdr_output_test.cpp
+    graphics/pipeline_records_test.cpp
     graphics/shader_constant_overrides_test.cpp
     core/hash_test.cpp
     core/stream_test.cpp

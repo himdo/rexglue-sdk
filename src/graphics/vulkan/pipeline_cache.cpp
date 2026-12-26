@@ -51,6 +51,8 @@
 #include <rex/types.h>
 #include <rex/ui/vulkan/util.h>
 
+#include "pipeline_records.h"
+
 REXCVAR_DEFINE_INT32(
     vulkan_pipeline_creation_threads, -1, "GPU/Vulkan",
     "Number of pipeline creation threads for Vulkan async pipeline creation (-1 for auto)")
@@ -421,6 +423,7 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
   // Initialize the pipeline storage stream - read pipeline descriptions and
   // collect used shader modifications to translate.
   std::vector<PipelineStoredDescription> pipeline_stored_descriptions;
+  size_t pipeline_storage_valid_count = 0;
   // <Shader hash, modification bits>.
   std::set<std::pair<uint64_t, uint64_t>> shader_translations_needed;
   auto pipeline_storage_file_path =
@@ -464,27 +467,22 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
       pipeline_stored_descriptions.resize(
           fread(pipeline_stored_descriptions.data(), sizeof(PipelineStoredDescription),
                 pipeline_storage_told_count, pipeline_storage_file_));
-      size_t pipeline_storage_read_count = pipeline_stored_descriptions.size();
-      size_t pipeline_storage_kept_count = 0;
-      size_t pipeline_storage_skipped_unsupported_count = 0;
-      size_t pipeline_storage_skipped_corrupted_count = 0;
-      for (size_t i = 0; i < pipeline_storage_read_count; ++i) {
-        const PipelineStoredDescription pipeline_stored_description =
-            pipeline_stored_descriptions[i];
-        // Validate file integrity, stop and truncate the stream if data is
-        // corrupted.
-        if (XXH3_64bits(&pipeline_stored_description.description,
-                        sizeof(pipeline_stored_description.description)) !=
-            pipeline_stored_description.description_hash) {
-          pipeline_storage_skipped_corrupted_count = pipeline_storage_read_count - i;
-          pipeline_storage_read_count = i;
-          break;
-        }
-        if (!ArePipelineRequirementsMet(pipeline_stored_description.description)) {
-          ++pipeline_storage_skipped_unsupported_count;
-          continue;
-        }
-        pipeline_stored_descriptions[pipeline_storage_kept_count++] = pipeline_stored_description;
+      const size_t pipeline_storage_read_count = pipeline_stored_descriptions.size();
+      pipeline_storage_valid_count = SelectPipelineRecords(
+          pipeline_stored_descriptions,
+          [](const PipelineStoredDescription& stored) {
+            return XXH3_64bits(&stored.description, sizeof(stored.description)) ==
+                   stored.description_hash;
+          },
+          [this](const PipelineStoredDescription& stored) {
+            return ArePipelineRequirementsMet(stored.description);
+          });
+      const size_t pipeline_storage_kept_count = pipeline_stored_descriptions.size();
+      const size_t pipeline_storage_skipped_unsupported_count =
+          pipeline_storage_valid_count - pipeline_storage_kept_count;
+      const size_t pipeline_storage_skipped_corrupted_count =
+          pipeline_storage_read_count - pipeline_storage_valid_count;
+      for (const auto& pipeline_stored_description : pipeline_stored_descriptions) {
         // Mark the shader modifications as needed for translation.
         shader_translations_needed.emplace(
             pipeline_stored_description.description.vertex_shader_hash,
@@ -495,7 +493,6 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
               pipeline_stored_description.description.pixel_shader_modification);
         }
       }
-      pipeline_stored_descriptions.resize(pipeline_storage_kept_count);
       if (pipeline_storage_skipped_unsupported_count || pipeline_storage_skipped_corrupted_count) {
         REXGPU_INFO(
             "VulkanPipelineCache: Pipeline storage filtering kept {} descriptions (skipped {} "
@@ -694,13 +691,13 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
     }
   }
 
-  // If any pipeline descriptions were corrupted (or the whole file has excess
-  // bytes in the end), truncate to the last valid pipeline description.
+  // Remove only corrupt or incomplete trailing records. Unsupported records
+  // remain valid on disk even when no pipelines can be preloaded on this GPU.
   rex::filesystem::TruncateStdioFile(
       pipeline_storage_file_,
       uint64_t(sizeof(pipeline_storage_file_header) +
-               sizeof(PipelineStoredDescription) * pipeline_stored_descriptions.size()));
-  if (pipeline_stored_descriptions.empty()) {
+               sizeof(PipelineStoredDescription) * pipeline_storage_valid_count));
+  if (!pipeline_storage_valid_count) {
     rex::filesystem::TruncateStdioFile(pipeline_storage_file_, 0);
     pipeline_storage_file_header.magic = pipeline_storage_magic;
     pipeline_storage_file_header.magic_api = pipeline_storage_magic_api;
