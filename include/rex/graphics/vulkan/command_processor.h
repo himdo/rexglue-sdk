@@ -50,6 +50,8 @@
 
 namespace rex::graphics::vulkan {
 
+class SegmentedOcclusion;
+
 class VulkanCommandProcessor : public CommandProcessor {
  public:
   // Single-descriptor layouts for use within a single frame.
@@ -487,7 +489,9 @@ class VulkanCommandProcessor : public CommandProcessor {
   void DisableHostOcclusionQueries();
   // Guest occlusion queries are measured inside render passes: these keep a
   // query that is active across a render pass change consistent.
-  void OcclusionQueryRenderPassBegun();
+  void BeginHostOcclusionQuery(uint32_t index);
+  void BeginGuestDrawQuery();
+  void ReportOcclusionResult(uint32_t address, bool available, uint64_t samples);
   void OcclusionQueryRenderPassEnding();
   // Writes the results of the queries whose submissions have completed.
   void DeliverCompletedOcclusionQueries();
@@ -925,25 +929,15 @@ class VulkanCommandProcessor : public CommandProcessor {
   static constexpr uint32_t kOcclusionQueryBlocks = 8;
   static constexpr uint32_t kMaxOcclusionQueries = kOcclusionQueryBlockSize * kOcclusionQueryBlocks;
   VkQueryPool occlusion_query_pool_ = VK_NULL_HANDLE;
-  VkBuffer occlusion_query_readback_buffer_ = VK_NULL_HANDLE;
-  VkDeviceMemory occlusion_query_readback_memory_ = VK_NULL_HANDLE;
-  uint32_t occlusion_query_readback_memory_type_ = UINT32_MAX;
-  VkDeviceSize occlusion_query_readback_memory_size_ = 0;
-  uint8_t* occlusion_query_readback_mapping_ = nullptr;
-  uint32_t occlusion_query_cursor_ = 0;
   bool occlusion_query_resources_available_ = false;
   enum class OcclusionQueryState : uint8_t {
-    // Begun by the guest outside a render pass: the host query begins with the
-    // next render pass.
-    kWaitingForRenderPass,
+    kWaitingForDraw,
     kInRenderPass,
-    // Can't be measured (a render pass ended after drawing, no free query):
-    // reported as visible.
     kUnmeasurable,
   };
   struct ActiveOcclusionQuery {
     uint32_t host_index = UINT32_MAX;
-    uint64_t draws_at_begin = 0;
+    std::shared_ptr<SegmentedOcclusion> segments;
     OcclusionQueryState state = OcclusionQueryState::kUnmeasurable;
     bool valid = false;
   } active_occlusion_query_;
@@ -951,6 +945,7 @@ class VulkanCommandProcessor : public CommandProcessor {
     uint32_t end_address;
     uint32_t host_index;
     uint64_t submission;
+    std::shared_ptr<SegmentedOcclusion> segments;
   };
   std::deque<PendingOcclusionQuery> occlusion_queries_pending_;
   uint32_t occlusion_query_block_ = UINT32_MAX;
