@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include "pipeline_storage.h"
 #include "thirdparty/dxbc/DXBCChecksum.h"
 #include "../fable2/fable2_draw_hacks.h"
 
@@ -724,6 +725,11 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
 }
 
 void PipelineCache::ShutdownShaderStorage() {
+  // A storage switch may occur between draws, while translation still uses
+  // the old files and shader indices. Full shutdown already joined the workers.
+  if (!creation_threads_.empty()) {
+    EndSubmission();
+  }
   if (storage_write_thread_) {
     {
       std::lock_guard<std::mutex> lock(storage_write_request_lock_);
@@ -753,20 +759,6 @@ void PipelineCache::ShutdownShaderStorage() {
 }
 
 void PipelineCache::EndSubmission() {
-  if (shader_storage_file_flush_needed_ || pipeline_storage_file_flush_needed_) {
-    {
-      std::lock_guard<std::mutex> lock(storage_write_request_lock_);
-      if (shader_storage_file_flush_needed_) {
-        storage_write_flush_shaders_ = true;
-      }
-      if (pipeline_storage_file_flush_needed_) {
-        storage_write_flush_pipelines_ = true;
-      }
-    }
-    storage_write_request_cond_.notify_one();
-    shader_storage_file_flush_needed_ = false;
-    pipeline_storage_file_flush_needed_ = false;
-  }
   if (!creation_threads_.empty()) {
     CreateQueuedPipelinesOnProcessorThread();
     // Await creation of all queued pipelines.
@@ -785,6 +777,24 @@ void PipelineCache::EndSubmission() {
     if (await_creation_completion_event) {
       creation_request_cond_.notify_one();
       rex::thread::Wait(creation_completion_event_.get(), false);
+    }
+  }
+
+  // Background translation and the processor may both queue shaders. Publish
+  // flush requests after the last creation job, under the same lock as the
+  // enqueue operations. Keep requests from earlier submissions intact.
+  if (storage_write_thread_) {
+    bool notify;
+    {
+      std::lock_guard<std::mutex> lock(storage_write_request_lock_);
+      const bool shaders =
+          storage::RequestFlush(shader_storage_file_flush_needed_, storage_write_flush_shaders_);
+      const bool pipelines = storage::RequestFlush(pipeline_storage_file_flush_needed_,
+                                                   storage_write_flush_pipelines_);
+      notify = shaders || pipelines;
+    }
+    if (notify) {
+      storage_write_request_cond_.notify_one();
     }
   }
 }
@@ -950,9 +960,9 @@ bool PipelineCache::ConfigurePipeline(
           vertex_shader->shader().ucode_storage_index() != shader_storage_index_) {
         vertex_shader->shader().set_ucode_storage_index(shader_storage_index_);
         assert_not_null(storage_write_thread_);
-        shader_storage_file_flush_needed_ = true;
         {
           std::lock_guard<std::mutex> storage_lock(storage_write_request_lock_);
+          shader_storage_file_flush_needed_ = true;
           storage_write_shader_queue_.push_back(&vertex_shader->shader());
         }
         storage_write_request_cond_.notify_all();
@@ -977,9 +987,9 @@ bool PipelineCache::ConfigurePipeline(
             pixel_shader->shader().ucode_storage_index() != shader_storage_index_) {
           pixel_shader->shader().set_ucode_storage_index(shader_storage_index_);
           assert_not_null(storage_write_thread_);
-          shader_storage_file_flush_needed_ = true;
           {
             std::lock_guard<std::mutex> storage_lock(storage_write_request_lock_);
+            shader_storage_file_flush_needed_ = true;
             storage_write_shader_queue_.push_back(&pixel_shader->shader());
           }
           storage_write_request_cond_.notify_all();
@@ -1051,9 +1061,9 @@ bool PipelineCache::ConfigurePipeline(
 
   if (pipeline_storage_file_) {
     assert_not_null(storage_write_thread_);
-    pipeline_storage_file_flush_needed_ = true;
     {
       std::lock_guard<std::mutex> lock(storage_write_request_lock_);
+      pipeline_storage_file_flush_needed_ = true;
       storage_write_pipeline_queue_.emplace_back();
       PipelineStoredDescription& stored_description = storage_write_pipeline_queue_.back();
       stored_description.description_hash = hash;
@@ -3090,52 +3100,34 @@ void PipelineCache::StorageWriteThread() {
   std::vector<uint32_t> ucode_guest_endian;
   ucode_guest_endian.reserve(0xFFFF);
 
-  bool flush_shaders = false;
-  bool flush_pipelines = false;
-
   while (true) {
-    if (flush_shaders) {
-      flush_shaders = false;
+    storage::WriteBatch<Shader, PipelineStoredDescription> work;
+    {
+      std::unique_lock<std::mutex> lock(storage_write_request_lock_);
+      switch (work.Take(storage_write_shader_queue_, storage_write_pipeline_queue_,
+                        storage_write_flush_shaders_, storage_write_flush_pipelines_,
+                        storage_write_thread_shutdown_)) {
+        case storage::Action::kWait:
+          storage_write_request_cond_.wait(lock);
+          continue;
+        case storage::Action::kStop:
+          return;
+        case storage::Action::kProcess:
+          break;
+      }
+    }
+
+    // Never hold the queue lock during file I/O.
+    if (work.flush_shaders) {
       assert_not_null(shader_storage_file_);
       fflush(shader_storage_file_);
     }
-    if (flush_pipelines) {
-      flush_pipelines = false;
+    if (work.flush_pipelines) {
       assert_not_null(pipeline_storage_file_);
       fflush(pipeline_storage_file_);
     }
 
-    const Shader* shader = nullptr;
-    PipelineStoredDescription pipeline_description;
-    bool write_pipeline = false;
-    {
-      std::unique_lock<std::mutex> lock(storage_write_request_lock_);
-      if (storage_write_thread_shutdown_) {
-        return;
-      }
-      if (!storage_write_shader_queue_.empty()) {
-        shader = storage_write_shader_queue_.front();
-        storage_write_shader_queue_.pop_front();
-      } else if (storage_write_flush_shaders_) {
-        storage_write_flush_shaders_ = false;
-        flush_shaders = true;
-      }
-      if (!storage_write_pipeline_queue_.empty()) {
-        std::memcpy(&pipeline_description, &storage_write_pipeline_queue_.front(),
-                    sizeof(pipeline_description));
-        storage_write_pipeline_queue_.pop_front();
-        write_pipeline = true;
-      } else if (storage_write_flush_pipelines_) {
-        storage_write_flush_pipelines_ = false;
-        flush_pipelines = true;
-      }
-      if (!shader && !write_pipeline) {
-        storage_write_request_cond_.wait(lock);
-        continue;
-      }
-    }
-
-    if (shader) {
+    if (const Shader* shader = work.shader) {
       shader_header.ucode_data_hash = shader->ucode_data_hash();
       shader_header.ucode_dword_count = shader->ucode_dword_count();
       shader_header.type = shader->type();
@@ -3152,9 +3144,9 @@ void PipelineCache::StorageWriteThread() {
       }
     }
 
-    if (write_pipeline) {
+    if (work.write_pipeline) {
       assert_not_null(pipeline_storage_file_);
-      fwrite(&pipeline_description, sizeof(pipeline_description), 1, pipeline_storage_file_);
+      fwrite(&work.pipeline, sizeof(work.pipeline), 1, pipeline_storage_file_);
     }
   }
 }
@@ -3183,9 +3175,9 @@ bool PipelineCache::PrepareRuntimeDescriptionForQueuedCreation(
             translation->shader().ucode_storage_index() != shader_storage_index_) {
           translation->shader().set_ucode_storage_index(shader_storage_index_);
           assert_not_null(storage_write_thread_);
-          shader_storage_file_flush_needed_ = true;
           {
             std::lock_guard<std::mutex> storage_lock(storage_write_request_lock_);
+            shader_storage_file_flush_needed_ = true;
             storage_write_shader_queue_.push_back(&translation->shader());
           }
           storage_write_request_cond_.notify_all();

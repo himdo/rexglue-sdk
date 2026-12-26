@@ -19,6 +19,7 @@ add_executable(unit_tests
     ppc/stack_test.cpp
     system/guest_path_test.cpp
     system/achievement_manager_test.cpp
+    graphics/d3d12_pipeline_storage_test.cpp
     system/function_dispatcher_test.cpp
     system/xsocket_address_test.cpp
     input/input_assignment_test.cpp
