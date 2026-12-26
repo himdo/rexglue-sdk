@@ -11,7 +11,6 @@ add_executable(unit_tests
     core/frame_recorder_test.cpp
     core/vfs_overwrite_test.cpp
     graphics/hdr_output_test.cpp
-    graphics/pipeline_records_test.cpp
     graphics/shader_constant_overrides_test.cpp
     core/hash_test.cpp
     core/stream_test.cpp
@@ -26,6 +25,7 @@ add_executable(unit_tests
     codegen/codegen_writer_test.cpp
     codegen/output_partition_test.cpp
     codegen/output_stamp_test.cpp
+    graphics/pipeline_records_test.cpp
 )
 
 target_sources(unit_tests PRIVATE
