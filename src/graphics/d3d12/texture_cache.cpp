@@ -2520,7 +2520,7 @@ void D3D12TextureCache::CommitDirectResolve(const draw_util::ResolveInfo& resolv
       descriptors_changed = true;
     }
     // Outdated before, or made so by the write to memory: up to date now.
-    MakeTextureUpToDateAndWatch(texture);
+    MakeTextureUpToDateAndWatch(texture, target.level);
   }
   if (descriptors_changed) {
     ResetTextureBindings();

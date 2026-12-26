@@ -250,6 +250,7 @@ class VulkanTextureCache final : public TextureCache {
     void set_direct_resolve_candidate() { direct_resolve_candidate_ = true; }
 
     // Doesn't transition (the caller must insert the barrier).
+    Usage usage() const { return usage_; }
     Usage SetUsage(Usage new_usage) {
       Usage old_usage = usage_;
       usage_ = new_usage;
@@ -257,7 +258,9 @@ class VulkanTextureCache final : public TextureCache {
     }
 
     VkImageView GetView(bool is_signed, uint32_t host_swizzle, bool is_array = true);
-    VkImageView GetOrCreate3DAs2DImageView(bool is_signed, uint32_t host_swizzle);
+    void Prepare3DAs2D();
+    VkImageView Get3DAs2DImageView(bool is_signed, uint32_t host_swizzle);
+    bool NeedsTransferBarrier(uint32_t first_level, uint32_t last_level);
 
    private:
     union ViewKey {
@@ -319,8 +322,8 @@ class VulkanTextureCache final : public TextureCache {
     uint32_t last_view_inputs_ = 0;
     VkImageView last_view_ = VK_NULL_HANDLE;
     std::unique_ptr<VulkanTexture> texture_3d_as_2d_;
-    VkImageView image_view_3d_as_2d_unsigned_ = VK_NULL_HANDLE;
-    VkImageView image_view_3d_as_2d_signed_ = VK_NULL_HANDLE;
+    bool slice_ready_ = false;
+    uint32_t written_levels_ = 0;
   };
 
   struct VulkanTextureBinding {
@@ -370,6 +373,8 @@ class VulkanTextureCache final : public TextureCache {
   void ShutdownScaledResolveBuffer();
 
   const HostFormatPair& GetHostFormatPair(TextureKey key) const;
+  std::unique_ptr<VulkanTexture> CreateTextureResource(TextureKey key, bool slice_3d);
+  void PrepareTransferWrite(VulkanTexture& texture, uint32_t first_level, uint32_t last_level);
 
   void GetTextureUsageMasks(VulkanTexture::Usage usage, VkPipelineStageFlags& stage_mask,
                             VkAccessFlags& access_mask, VkImageLayout& layout);
@@ -480,6 +485,8 @@ class VulkanTextureCache final : public TextureCache {
   // Whether the host supports the copies direct resolves make into textures of
   // this guest format.
   bool IsDirectResolveFormat(xenos::TextureFormat format) const;
+  bool direct_resolve_blit_from_8888_supported_ = false;
+  bool direct_resolve_blit_from_2101010_supported_ = false;
   bool direct_resolve_blit_to_1555_supported_ = false;
   bool direct_resolve_blit_to_2101010_supported_ = false;
   bool direct_resolve_blit_to_8888_supported_ = false;

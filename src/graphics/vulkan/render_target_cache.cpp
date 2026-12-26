@@ -39,6 +39,7 @@
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/ui/vulkan/util.h>
+#include "texture_transfer.h"
 
 REXCVAR_DEFINE_STRING(render_target_path_vulkan, "", "GPU/Vulkan",
                       "Vulkan render target implementation path")
@@ -1285,10 +1286,8 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
     const bool samples_usable =
         edram_info.msaa_samples == xenos::MsaaSamples::k1X ||
         (direct_mode >= 2 && direct_same_format &&
-         ((edram_info.msaa_samples == xenos::MsaaSamples::k2X &&
-           sample_select == xenos::CopySampleSelect::k01) ||
-          (edram_info.msaa_samples == xenos::MsaaSamples::k4X &&
-           sample_select == xenos::CopySampleSelect::k0123)));
+         texture_transfer::CanAverageSamples(edram_info.msaa_samples, sample_select,
+                                             msaa_2x_attachments_supported_));
     direct_copy_mode = edram_info.msaa_samples != xenos::MsaaSamples::k1X
                            ? DeferredCommandBuffer::ImageCopyMode::kResolve
                        : direct_same_format ? DeferredCommandBuffer::ImageCopyMode::kCopy
@@ -1382,12 +1381,12 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
       if (edram_info.msaa_samples == xenos::MsaaSamples::k1X) {
         samples_ok = true;
         direct_convert_samples[0] = 0;
-      } else if (edram_info.msaa_samples == xenos::MsaaSamples::k2X &&
-                 msaa_2x_attachments_supported_) {
-        const int32_t host_0 =
-            int32_t(draw_util::GetD3D10SampleIndexForGuest2xMSAA(0, true));
-        const int32_t host_1 =
-            int32_t(draw_util::GetD3D10SampleIndexForGuest2xMSAA(1, true));
+      } else if (edram_info.msaa_samples == xenos::MsaaSamples::k2X) {
+        // Unlike a fixed-function resolve, this shader selects its samples.
+        const int32_t host_0 = int32_t(
+            draw_util::GetD3D10SampleIndexForGuest2xMSAA(0, msaa_2x_attachments_supported_));
+        const int32_t host_1 = int32_t(
+            draw_util::GetD3D10SampleIndexForGuest2xMSAA(1, msaa_2x_attachments_supported_));
         if (sample_select == xenos::CopySampleSelect::k0) {
           samples_ok = true;
           direct_convert_samples[0] = host_0;
@@ -1461,6 +1460,21 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
           }
         }
       }
+    }
+  }
+
+  // Determine whether the conversion can actually run before omitting the
+  // memory path. Pipeline compilation, image allocation and descriptor setup
+  // can fail independently. In that case the regular resolve is authoritative.
+  VkImage converted = VK_NULL_HANDLE;
+  if (direct_source && direct_convert_mode != UINT32_MAX) {
+    command_processor_.SetGpuTimeCategory(VulkanCommandProcessor::kGpuTimeResolve);
+    converted = RunDirectConvert(direct_convert_mode, *direct_source, direct_source_x,
+                                 direct_source_y, direct_convert_width, direct_convert_height,
+                                 direct_convert_samples[0], direct_convert_samples[1]);
+    if (converted == VK_NULL_HANDLE) {
+      direct_source = nullptr;
+      direct_skip_memory = false;
     }
   }
 
@@ -1622,23 +1636,11 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
     copied = true;
   }
 
-  if (direct_source && direct_convert_mode != UINT32_MAX) {
-    // Converted into the scratch image, then copied from there.
+  if (converted != VK_NULL_HANDLE) {
     command_processor_.SetGpuTimeCategory(VulkanCommandProcessor::kGpuTimeResolve);
-    VkImage converted = RunDirectConvert(
-        direct_convert_mode, *direct_source, direct_source_x, direct_source_y,
-        direct_convert_width, direct_convert_height, direct_convert_samples[0],
-        direct_convert_samples[1]);
-    if (converted == VK_NULL_HANDLE) {
-      // Too late to take the path through memory if it was skipped: this
-      // only happens if the shader or the scratch image can't be created,
-      // the first time.
-      REXGPU_ERROR("VulkanRenderTargetCache: direct HDR/depth resolve conversion failed");
-    } else {
-      texture_cache.CommitDirectResolve(resolve_info, converted,
-                                        DeferredCommandBuffer::ImageCopyMode::kCopy, 0, 0,
-                                        direct_invalidate_others);
-    }
+    texture_cache.CommitDirectResolve(resolve_info, converted,
+                                      DeferredCommandBuffer::ImageCopyMode::kCopy, 0, 0,
+                                      direct_invalidate_others);
   } else if (direct_source) {
     command_processor_.SetGpuTimeCategory(VulkanCommandProcessor::kGpuTimeResolve);
     VulkanRenderTarget& vulkan_rt = *direct_source;
@@ -2403,11 +2405,12 @@ struct DirectConvertConstants {
 }  // namespace
 
 bool VulkanRenderTargetCache::EnsureDirectConvertLayouts() {
-  if (direct_convert_pipeline_layouts_[0] != VK_NULL_HANDLE) {
-    return true;
-  }
+  // A failed second layout can leave the first one allocated for cleanup.
   if (direct_convert_layouts_failed_) {
     return false;
+  }
+  if (direct_convert_pipeline_layouts_[0] != VK_NULL_HANDLE) {
+    return true;
   }
   direct_convert_layouts_failed_ = true;
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
@@ -2489,10 +2492,14 @@ VkPipeline VulkanRenderTargetCache::GetDirectConvertPipeline(uint32_t mode, bool
 
 bool VulkanRenderTargetCache::EnsureDirectConvertImage(uint32_t mode) {
   DirectConvertImage& scratch = direct_convert_images_[mode];
+  // An allocated image alone is unusable if its view or descriptor failed.
+  if (scratch.failed) {
+    return false;
+  }
   if (scratch.image != VK_NULL_HANDLE) {
     return true;
   }
-  if (scratch.failed || !EnsureDirectConvertLayouts()) {
+  if (!EnsureDirectConvertLayouts()) {
     return false;
   }
   scratch.failed = true;
@@ -2630,11 +2637,14 @@ void VulkanRenderTargetCache::DestroyDirectConvertResources() {
     ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, scratch.memory);
     scratch.descriptor_set = VK_NULL_HANDLE;
     scratch.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    scratch.failed = false;
   }
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device,
                                          direct_convert_descriptor_pool_);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorSetLayout, device,
                                          direct_convert_storage_layout_);
+  direct_convert_layouts_failed_ = false;
+  std::memset(direct_convert_pipeline_failed_, 0, sizeof(direct_convert_pipeline_failed_));
 }
 
 bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
