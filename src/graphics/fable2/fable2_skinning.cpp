@@ -4,9 +4,15 @@
 #include <cmath>
 #include <cstring>
 
+#include <rex/cvar.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/xenos.h>
 #include <rex/types.h>
+
+#include "skinning_normals.h"
+
+REXCVAR_DEFINE_BOOL(skinning_pack_normals_simd, false, "GPU",
+                    "Pack Fable II CPU skinning normals together on SSE2 hosts");
 
 namespace rex::graphics::fable2 {
 
@@ -65,16 +71,6 @@ float SignedField(uint32_t packed, uint32_t offset, uint32_t width, bool no_zero
     return (float(value) * 2.0f + 1.0f) * (1.0f / float((uint32_t(1) << width) - 1));
   }
   return std::max(float(value) * (1.0f / float((uint32_t(1) << (width - 1)) - 1)), -1.0f);
-}
-
-uint32_t PackSignedInteger(float value, uint32_t width, uint32_t offset) {
-  if (std::isnan(value)) {
-    value = 0.0f;
-  }
-  const float largest = float((uint32_t(1) << (width - 1)) - 1);
-  value = std::min(std::max(value, -1.0f - largest), largest);
-  const int32_t rounded = int32_t(value + std::copysign(0.5f, value));
-  return (uint32_t(rounded) & ((uint32_t(1) << width) - 1)) << offset;
 }
 
 float XenosMul(float a, float b) { return (a == 0.0f || b == 0.0f) ? 0.0f : a * b; }
@@ -160,6 +156,7 @@ bool ComputeFable2Skinning(const RegisterFile& regs, memory::Memory& memory,
   std::vector<uint8_t> output_capture;
   std::vector<uint8_t>& output = capture ? output_capture : output_scratch;
   output.resize(size_t(vertex_count) * kOutputDwords * 4);
+  const bool pack_simd = REXCVAR_GET(skinning_pack_normals_simd);
   for (uint32_t i = 0; i < vertex_count; ++i) {
     const uint8_t* vertex = vertices + size_t(i + index_offset) * kVertexDwords * 4;
     const Half4 p = ReadHalf4(vertex);
@@ -199,9 +196,7 @@ bool ComputeFable2Skinning(const RegisterFile& regs, memory::Memory& memory,
     }
     // Decoding and re-encoding the two 16-bit floats keeps their bytes.
     std::memcpy(element + 12, vertex + 20, 4);
-    WriteBigEndian(element + 16, PackSignedInteger(out_x, 10, 0) | PackSignedInteger(out_y, 10, 10) |
-                                     PackSignedInteger(out_z, 10, 20) |
-                                     PackSignedInteger(out_x, 2, 30));
+    WriteBigEndian(element + 16, skinning::PackNormal(out_x, out_y, out_z, pack_simd));
   }
 
   if (capture) {
