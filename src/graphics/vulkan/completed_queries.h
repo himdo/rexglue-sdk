@@ -21,7 +21,8 @@ class SegmentedOcclusion {
   void Issue() { ++outstanding_; }
 
   std::optional<Result> Complete(bool available, uint64_t samples) {
-    if (!outstanding_) return std::nullopt;
+    if (!outstanding_)
+      return std::nullopt;
     available_ &= available;
     if (available) {
       samples_ = samples > UINT64_MAX - samples_ ? UINT64_MAX : samples_ + samples;
@@ -38,7 +39,8 @@ class SegmentedOcclusion {
 
  private:
   std::optional<Result> Take() {
-    if (!ended_ || outstanding_ || delivered_) return std::nullopt;
+    if (!ended_ || outstanding_ || delivered_)
+      return std::nullopt;
     delivered_ = true;
     return Result{address_, available_, available_ ? samples_ : 0};
   }
@@ -61,8 +63,7 @@ void DrainCompletedQueries(Queue& pending, uint64_t completed, Read read, Delive
     const uint64_t submission = pending.front().submission;
     const uint32_t first = pending.front().host_index;
     uint32_t count = 1;
-    while (count < kMaxBatch && count < pending.size() &&
-           pending[count].submission == submission &&
+    while (count < kMaxBatch && count < pending.size() && pending[count].submission == submission &&
            pending[count].host_index == uint64_t(first) + count) {
       ++count;
     }

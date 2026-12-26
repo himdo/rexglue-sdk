@@ -94,17 +94,21 @@ TEST_CASE("A guest query completes once across pass and fence boundaries", "[com
     SegmentedOcclusion q;
     size_t reports = 0;
     auto receive = [&](auto value) {
-      if (!value) return;
+      if (!value)
+        return;
       CHECK(value->available);
       CHECK(value->address == 0x1040);
       CHECK(value->samples == 5);
       ++reports;
     };
-    for (uint32_t i = 0; i < 3; ++i) q.Issue();
-    for (uint32_t i = 0; i < cut; ++i) receive(q.Complete(true, i ? 2 : 1));
+    for (uint32_t i = 0; i < 3; ++i)
+      q.Issue();
+    for (uint32_t i = 0; i < cut; ++i)
+      receive(q.Complete(true, i ? 2 : 1));
     CHECK(reports == 0);
     receive(q.Finish(0x1040));
-    for (uint32_t i = cut; i < 3; ++i) receive(q.Complete(true, i ? 2 : 1));
+    for (uint32_t i = cut; i < 3; ++i)
+      receive(q.Complete(true, i ? 2 : 1));
     CHECK(reports == 1);
     CHECK_FALSE(q.Finish(0x1040));
     CHECK_FALSE(q.Complete(true, 99));
