@@ -51,6 +51,7 @@ SharedMemory::~SharedMemory() {
 void SharedMemory::InitializeCommon() {
   num_system_page_flags_ = ((kBufferSize >> page_size_log2_) + 63) / 64;
   system_page_flags_valid_.assign(num_system_page_flags_, 0);
+  vertex_fetch_validity_.Invalidate();
   system_page_flags_valid_and_gpu_written_.assign(num_system_page_flags_, 0);
   system_page_flags_unprotected_.assign(num_system_page_flags_, 0);
   protect_ahead_block_scores_.assign(num_system_page_flags_, 0);
@@ -135,6 +136,7 @@ void SharedMemory::InvalidateRangeForReupload(uint32_t start, uint32_t length) {
     system_page_flags_valid_[i] &= ~bits;
     system_page_flags_valid_and_gpu_written_[i] &= ~bits;
   }
+  vertex_fetch_validity_.Invalidate();
 }
 
 bool SharedMemory::IsRangeGpuWritten(uint32_t start, uint32_t length) const {
@@ -206,6 +208,7 @@ void SharedMemory::InvalidateAllPages() {
   std::fill(system_page_flags_valid_.begin(), system_page_flags_valid_.end(), uint64_t(0));
   std::fill(system_page_flags_valid_and_gpu_written_.begin(),
             system_page_flags_valid_and_gpu_written_.end(), uint64_t(0));
+  vertex_fetch_validity_.Invalidate();
 }
 
 void SharedMemory::SetSystemPageBlocksValidWithGpuDataWritten() {
@@ -214,6 +217,7 @@ void SharedMemory::SetSystemPageBlocksValidWithGpuDataWritten() {
   // Pages that are valid only because the CPU uploaded them lose their valid
   // bit here, so the next frame re-reads them from guest memory.
   system_page_flags_valid_ = system_page_flags_valid_and_gpu_written_;
+  vertex_fetch_validity_.Invalidate();
 }
 
 void SharedMemory::ClearCache() {
@@ -542,24 +546,9 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
       if (!EnsureHostGpuMemoryAllocated(start, length)) {
         return false;
       }
-      uint32_t page_first = start >> page_size_log2_;
-      uint32_t page_last = (start + length - 1) >> page_size_log2_;
-      uint32_t block_first = page_first >> 6;
-      uint32_t block_last = page_last >> 6;
-      for (uint32_t block = block_first; block <= block_last; ++block) {
-        uint64_t needed = UINT64_MAX;
-        if (block == block_first) {
-          needed &= ~((uint64_t(1) << (page_first & 63)) - 1);
-        }
-        if (block == block_last && (page_last & 63) != 63) {
-          needed &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
-        }
-        uint64_t valid = __atomic_load_n(&system_page_flags_valid_[block], __ATOMIC_RELAXED);
-        if ((valid & needed) != needed) {
-          all_valid = false;
-          break;
-        }
-      }
+      all_valid =
+          VertexFetchValidity::PagesValid(system_page_flags_valid_.data(), start >> page_size_log2_,
+                                          (start + length - 1) >> page_size_log2_);
     }
     if (all_valid) {
       return true;
@@ -790,12 +779,17 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
     if (i == block_last && (page_last & 63) != 63) {
       invalidate_bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
     }
-    system_page_flags_valid_[i] &= ~invalidate_bits;
+    // Writers hold the global lock. Use an atomic store for the command
+    // processor's optimistic page checks without a locked read-modify-write.
+    std::atomic_ref valid(system_page_flags_valid_[i]);
+    valid.store(valid.load(std::memory_order_relaxed) & ~invalidate_bits,
+                std::memory_order_relaxed);
     system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
     // The caller makes the returned range writable.
     system_page_flags_unprotected_[i] |= invalidate_bits;
   }
 
+  vertex_fetch_validity_.Invalidate();
   FireWatches(page_first, page_last, false);
 
   return std::make_pair(page_first << page_size_log2_, (page_last - page_first + 1)
