@@ -24,6 +24,11 @@
 #include <rex/input/xinput/xinput_input_driver.h>
 #include <rex/logging.h>
 
+#include "device_refresh.h"
+
+REXCVAR_DEFINE_BOOL(input_reuse_device_order, false, "Input",
+                    "Reuse assigned ordinals when input device enumeration is unchanged");
+
 REXCVAR_DEFINE_STRING(input_backend, "sdl", "Input", "Input backend: sdl, xinput")
     .allowed({"sdl", "xinput"});
 
@@ -95,6 +100,14 @@ void InputSystem::RefreshDevices() {
       seen.push_back(info);
       owners.push_back(driver.get());
     }
+  }
+
+  // Keep the new metadata and driver pointers even when IDs do not change.
+  // Local vectors remain safe if driver enumeration re-enters this method.
+  if (REXCVAR_GET(input_reuse_device_order) && detail::ReuseDeviceOrder(devices_, seen)) {
+    devices_.swap(seen);
+    device_owners_.swap(owners);
+    return;
   }
 
   // Carry forward ordinals already handed out, so a device keeps its guest user
