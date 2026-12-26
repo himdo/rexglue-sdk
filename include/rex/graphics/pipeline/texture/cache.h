@@ -226,7 +226,8 @@ class TextureCache {
     bool mips_outdated(const std::unique_lock<std::recursive_mutex>& global_lock) const {
       return mips_outdated_;
     }
-    void MakeUpToDateAndWatch(const std::unique_lock<std::recursive_mutex>& global_lock);
+    void MakeUpToDateAndWatch(const std::unique_lock<std::recursive_mutex>& global_lock,
+                              bool base_updated, bool mips_updated);
 
     void WatchCallback(const std::unique_lock<std::recursive_mutex>& global_lock, bool is_mip);
 
@@ -561,8 +562,16 @@ class TextureCache {
                                 std::vector<std::pair<Texture*, bool>>& textures_out);
   // For a texture the implementation has filled with the current data of its
   // memory range by itself, without a load.
-  void MakeTextureUpToDateAndWatch(Texture& texture) {
-    texture.MakeUpToDateAndWatch(global_critical_region_.Acquire());
+  void MakeTextureUpToDateAndWatch(Texture& texture, uint32_t level) {
+    // A direct resolve changes the image without uploading its guest bytes.
+    // Invalidate only the affected fingerprint, including for partial writes.
+    // Otherwise an A -> GPU B -> CPU A sequence can leave B in the image.
+    if (level) {
+      texture.mips_content_hash_ = 0;
+    } else {
+      texture.base_content_hash_ = 0;
+    }
+    texture.MakeUpToDateAndWatch(global_critical_region_.Acquire(), level == 0, level != 0);
   }
 
  private:

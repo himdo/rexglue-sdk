@@ -477,13 +477,13 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
     if (load_base &&
         shared_memory().GetRangeContentHash(texture_key.base_page << 12,
                                             uint32_t(texture.GetGuestBaseSize()), base_hash) &&
-        base_hash == texture.base_content_hash_) {
+        base_hash && base_hash == texture.base_content_hash_) {
       load_base = false;
     }
     if (load_mips &&
         shared_memory().GetRangeContentHash(texture_key.mip_page << 12,
                                             uint32_t(texture.GetGuestMipsSize()), mips_hash) &&
-        mips_hash == texture.mips_content_hash_) {
+        mips_hash && mips_hash == texture.mips_content_hash_) {
       load_mips = false;
     }
   }
@@ -557,7 +557,9 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
         return true;
       }
     }
-    texture.MakeUpToDateAndWatch(global_lock);
+    // A CPU write may have invalidated the other range since preparation.
+    // Only retire the watches covered by this request, including hash hits.
+    texture.MakeUpToDateAndWatch(global_lock, pending_load.load_base, pending_load.load_mips);
   }
   texture.LogAction("Loaded");
 
@@ -804,16 +806,16 @@ TextureCache::Texture::~Texture() {
 }
 
 void TextureCache::Texture::MakeUpToDateAndWatch(
-    const std::unique_lock<std::recursive_mutex>& global_lock) {
+    const std::unique_lock<std::recursive_mutex>& global_lock, bool base_updated, bool mips_updated) {
   SharedMemory& shared_memory = texture_cache().shared_memory();
-  if (base_outdated_) {
+  if (base_updated && base_outdated_) {
     assert_not_zero(GetGuestBaseSize());
     base_outdated_ = false;
     base_watch_handle_ = shared_memory.WatchMemoryRange(
         key().base_page << 12, GetGuestBaseSize(), TextureCache::WatchCallback, this, nullptr, 0);
     outdated_mask_.fetch_and(~kOutdatedBitBase, std::memory_order_release);
   }
-  if (mips_outdated_) {
+  if (mips_updated && mips_outdated_) {
     assert_not_zero(GetGuestMipsSize());
     mips_outdated_ = false;
     mips_watch_handle_ = shared_memory.WatchMemoryRange(

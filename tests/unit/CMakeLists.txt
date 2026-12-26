@@ -12,6 +12,7 @@ add_executable(unit_tests
     core/vfs_overwrite_test.cpp
     graphics/hdr_output_test.cpp
     graphics/shader_constant_overrides_test.cpp
+    graphics/texture_transfer_test.cpp
     core/hash_test.cpp
     core/stream_test.cpp
     core/chrono_test.cpp
