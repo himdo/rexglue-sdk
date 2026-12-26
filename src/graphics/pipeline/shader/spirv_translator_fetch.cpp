@@ -1485,8 +1485,9 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
               } else {
                 builder_->addCapability(spv::CapabilityDerivativeControl);
                 // A uniform offset affects the sample location, not the footprint.
-                const spv::Id gradient_coordinate =
-                    instr.attributes.unnormalized_coordinates ? coordinates[0] : coordinates_operand;
+                const spv::Id gradient_coordinate = instr.attributes.unnormalized_coordinates
+                                                        ? coordinates[0]
+                                                        : coordinates_operand;
                 gradient_h_1d =
                     builder_->createUnaryOp(spv::OpDPdxCoarse, type_float_, gradient_coordinate);
                 gradient_v_1d =
@@ -1565,8 +1566,8 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                     for (uint32_t j = 0; j < 3; ++j) {
                       assert_true(size[j] != spv::NoResult);
                       spv::Id raw = builder_->createCompositeExtract(gradient_ref, type_float_, j);
-                      spv::Id normalized =
-                          builder_->createNoContractionBinOp(spv::OpFDiv, type_float_, raw, size[j]);
+                      spv::Id normalized = builder_->createNoContractionBinOp(
+                          spv::OpFDiv, type_float_, raw, size[j]);
                       // Stacked array layers are addressed directly in layer
                       // units. Only true 3D images need a normalized Z gradient.
                       id_vector_temp_.push_back(
@@ -1693,8 +1694,8 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                     builder_->createCompositeExtract(gradients, type_float_, 2));
               };
               spv::Id layer_max_gradient = builder_->createBinBuiltinCall(
-                  type_float_, ext_inst_glsl_std_450_, GLSLstd450NMax,
-                  layer_magnitude(gradients_h), layer_magnitude(gradients_v));
+                  type_float_, ext_inst_glsl_std_450_, GLSLstd450NMax, layer_magnitude(gradients_h),
+                  layer_magnitude(gradients_v));
               if (instr.attributes.use_register_gradients &&
                   !instr.attributes.unnormalized_coordinates) {
                 // Implicit derivatives already use the converted layer coordinate.
