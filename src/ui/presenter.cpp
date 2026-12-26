@@ -497,8 +497,8 @@ void Presenter::PaintFromUIThread(bool force_paint) {
     if (retry_surface ||
         surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated) {
       UpdateSurfacePaintConnectionFromUIThread(nullptr, false);
-      if (retry_surface && surface_paint_connection_state_ ==
-                               SurfacePaintConnectionState::kConnectedPaintable) {
+      if (retry_surface &&
+          surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable) {
         REXLOG_INFO("Presenter: Restored presentation after a surface interruption");
       }
     }

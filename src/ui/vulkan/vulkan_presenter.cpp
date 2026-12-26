@@ -1604,8 +1604,8 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   constexpr uint64_t kAcquireTimeoutNs = UINT64_MAX;
 #endif
   VkResult acquire_result =
-      dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, kAcquireTimeoutNs, acquire_semaphore,
-                                VK_NULL_HANDLE, &swapchain_image_index);
+      dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, kAcquireTimeoutNs,
+                                acquire_semaphore, VK_NULL_HANDLE, &swapchain_image_index);
   switch (acquire_result) {
     case VK_TIMEOUT:
     case VK_NOT_READY:
