@@ -546,9 +546,9 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
       if (!EnsureHostGpuMemoryAllocated(start, length)) {
         return false;
       }
-      all_valid = VertexFetchValidity::PagesValid(system_page_flags_valid_.data(),
-                                                   start >> page_size_log2_,
-                                                   (start + length - 1) >> page_size_log2_);
+      all_valid =
+          VertexFetchValidity::PagesValid(system_page_flags_valid_.data(), start >> page_size_log2_,
+                                          (start + length - 1) >> page_size_log2_);
     }
     if (all_valid) {
       return true;

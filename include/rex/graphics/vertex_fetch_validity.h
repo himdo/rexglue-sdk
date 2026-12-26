@@ -53,9 +53,11 @@ inline void ValidateStagedPageHashes(uint32_t first, uint32_t count, Resident re
                                      HashAt hash_at) {
   // Keep the staging reads ahead of the optimistic validity check.
   std::atomic_thread_fence(std::memory_order_acq_rel);
-  if (!count || resident(first, count)) return;
+  if (!count || resident(first, count))
+    return;
   for (uint32_t page = first; page < first + count; ++page) {
-    if (count == 1 || !resident(page, 1)) hash_at(page) = 0;
+    if (count == 1 || !resident(page, 1))
+      hash_at(page) = 0;
   }
 }
 

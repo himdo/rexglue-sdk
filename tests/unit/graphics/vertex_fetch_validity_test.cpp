@@ -50,15 +50,16 @@ TEST_CASE("Unchanged vertex descriptors still need all their pages", "[vertex_fe
 }
 
 TEST_CASE("Vertex range masks include both endpoints and only covered pages", "[vertex_fetch]") {
-  constexpr std::array<uint32_t, 13> boundaries = {
-      0, 1, 31, 32, 62, 63, 64, 65, 95, 126, 127, 128, 191};
+  constexpr std::array<uint32_t, 13> boundaries = {0,  1,  31,  32,  62,  63, 64,
+                                                   65, 95, 126, 127, 128, 191};
   std::array<uint64_t, 3> pages;
   for (uint32_t missing = 0; missing < 192; ++missing) {
     pages.fill(UINT64_MAX);
     pages[missing / 64] &= ~(uint64_t{1} << (missing % 64));
     for (uint32_t first : boundaries) {
       for (uint32_t last : boundaries) {
-        if (last < first) continue;
+        if (last < first)
+          continue;
         const bool expected = missing < first || missing > last;
         REQUIRE(VertexFetchValidity::PagesValid(pages.data(), first, last) == expected);
       }
@@ -84,8 +85,9 @@ TEST_CASE("A guest rewrite between fingerprinting and staging cannot hide a late
   };
   request_a();
   REQUIRE(staged == b);  // Reproduce the stale copy without validation.
-  ValidateStagedPageHashes(0, 1, [&](uint32_t, uint32_t) { return valid; },
-                           [&](uint32_t) -> uint64_t& { return cached; });
+  ValidateStagedPageHashes(
+      0, 1, [&](uint32_t, uint32_t) { return valid; },
+      [&](uint32_t) -> uint64_t& { return cached; });
   REQUIRE(cached == 0);
   valid = true;
   request_a();
