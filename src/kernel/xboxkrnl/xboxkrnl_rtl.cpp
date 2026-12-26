@@ -13,6 +13,7 @@
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
 #include <algorithm>
+#include <atomic>
 #include <string>
 
 #include <rex/chrono/chrono_steady_cast.h>
@@ -338,6 +339,44 @@ struct X_RTL_CRITICAL_SECTION {
 #pragma pack(pop)
 static_assert_size(X_RTL_CRITICAL_SECTION, 28);
 
+namespace {
+
+// The guest layout is packed. Only bind atomic_ref on sufficiently aligned
+// storage. Reads for recursion and concurrent ownership changes must agree
+// on the same atomic representation, including the guest byte order.
+using OwnerRef = std::atomic_ref<rex::be<uint32_t>>;
+
+inline bool HasAtomicOwner(X_RTL_CRITICAL_SECTION* cs) {
+  return OwnerRef::is_always_lock_free &&
+         reinterpret_cast<uintptr_t>(&cs->owning_thread) % OwnerRef::required_alignment == 0;
+}
+
+inline uint32_t ReadOwner(X_RTL_CRITICAL_SECTION* cs) {
+  if (HasAtomicOwner(cs)) {
+    return OwnerRef(cs->owning_thread).load(std::memory_order_acquire).get();
+  }
+  return cs->owning_thread;
+}
+
+inline void WriteOwner(X_RTL_CRITICAL_SECTION* cs, uint32_t thread) {
+  if (HasAtomicOwner(cs)) {
+    OwnerRef(cs->owning_thread).store(rex::be<uint32_t>(thread), std::memory_order_release);
+  } else {
+    cs->owning_thread = thread;
+  }
+}
+
+#if REX_ARCH_AMD64 && (defined(__clang__) || defined(__GNUC__))
+inline bool IsContended(int32_t* count) {
+  if (reinterpret_cast<uintptr_t>(count) % alignof(int32_t) != 0) {
+    return false;
+  }
+  return __atomic_load_n(count, __ATOMIC_SEQ_CST) != -1;
+}
+#endif
+
+}  // namespace
+
 void xeRtlInitializeCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cs_ptr) {
   cs->header.type = 1;      // EventSynchronizationObject (auto reset)
   cs->header.absolute = 0;  // spin count div 256
@@ -380,18 +419,26 @@ void RtlEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
   uint32_t cur_thread = XThread::GetCurrentThread()->guest_object();
   uint32_t spin_count = cs->header.absolute * 256;
 
-  if (cs->owning_thread == cur_thread) {
+  if (ReadOwner(cs) == cur_thread) {
     // We already own the lock.
     rex::thread::atomic_inc(&cs->lock_count);
     cs->recursion_count++;
     return;
   }
 
-  // Spin loop
-  while (spin_count--) {
+  // Keep the first and final attempts unconditional. While contended,
+  // intermediate polls can leave the line shared. A load never grants
+  // ownership. Only the existing CAS and waiter path can do that.
+  for (uint32_t remaining = spin_count; remaining != 0; --remaining) {
+#if REX_ARCH_AMD64 && (defined(__clang__) || defined(__GNUC__))
+    if (remaining != spin_count && remaining > 1 && IsContended(&cs->lock_count)) {
+      __builtin_ia32_pause();
+      continue;
+    }
+#endif
     if (rex::thread::atomic_cas(-1, 0, &cs->lock_count)) {
       // Acquired.
-      cs->owning_thread = cur_thread;
+      WriteOwner(cs, cur_thread);
       cs->recursion_count = 1;
       return;
     }
@@ -402,8 +449,8 @@ void RtlEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
     xeKeWaitForSingleObject(reinterpret_cast<void*>(cs.host_address()), 8, 0, 0, nullptr);
   }
 
-  assert_true(cs->owning_thread == 0);
-  cs->owning_thread = cur_thread;
+  assert_true(ReadOwner(cs) == 0);
+  WriteOwner(cs, cur_thread);
   cs->recursion_count = 1;
 }
 
@@ -412,10 +459,10 @@ u32 RtlTryEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
 
   if (rex::thread::atomic_cas(-1, 0, &cs->lock_count)) {
     // Able to steal the lock right away.
-    cs->owning_thread = thread;
+    WriteOwner(cs, thread);
     cs->recursion_count = 1;
     return 1;
-  } else if (cs->owning_thread == thread) {
+  } else if (ReadOwner(cs) == thread) {
     // Already own the lock.
     rex::thread::atomic_inc(&cs->lock_count);
     ++cs->recursion_count;
@@ -427,7 +474,7 @@ u32 RtlTryEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
 }
 
 void RtlLeaveCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
-  assert_true(cs->owning_thread == XThread::GetCurrentThread()->guest_object());
+  assert_true(ReadOwner(cs) == XThread::GetCurrentThread()->guest_object());
 
   // Drop recursion count - if it isn't zero we still have the lock.
   assert_true(cs->recursion_count > 0);
@@ -439,7 +486,7 @@ void RtlLeaveCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
   }
 
   // Not owned - unlock!
-  cs->owning_thread = 0;
+  WriteOwner(cs, 0);
   if (rex::thread::atomic_dec(&cs->lock_count) != -1) {
     // There were waiters - wake one of them.
     xeKeSetEvent(reinterpret_cast<X_KEVENT*>(cs.host_address()), 1, 0);
