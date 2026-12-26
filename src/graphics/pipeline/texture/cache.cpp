@@ -806,7 +806,8 @@ TextureCache::Texture::~Texture() {
 }
 
 void TextureCache::Texture::MakeUpToDateAndWatch(
-    const std::unique_lock<std::recursive_mutex>& global_lock, bool base_updated, bool mips_updated) {
+    const std::unique_lock<std::recursive_mutex>& global_lock, bool base_updated,
+    bool mips_updated) {
   SharedMemory& shared_memory = texture_cache().shared_memory();
   if (base_updated && base_outdated_) {
     assert_not_zero(GetGuestBaseSize());

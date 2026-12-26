@@ -53,14 +53,15 @@ TEST_CASE("A physical resolve averages exactly the requested guest samples", "[t
   using rex::graphics::xenos::MsaaSamples;
   for (bool native : {false, true}) {
     for (auto count : {MsaaSamples::k1X, MsaaSamples::k2X, MsaaSamples::k4X}) {
-      for (auto select : {CopySampleSelect::k0, CopySampleSelect::k1, CopySampleSelect::k2,
-                          CopySampleSelect::k3, CopySampleSelect::k01, CopySampleSelect::k23,
-                          CopySampleSelect::k0123}) {
+      for (auto select :
+           {CopySampleSelect::k0, CopySampleSelect::k1, CopySampleSelect::k2, CopySampleSelect::k3,
+            CopySampleSelect::k01, CopySampleSelect::k23, CopySampleSelect::k0123}) {
         // Only samples 0 and 3 of a 4x surface contain guest data in 2x
         // emulation. A full fixed-function average would include two holes.
         unsigned physical_count = count == MsaaSamples::k2X && !native ? 4 : 1u << uint32_t(count);
-        unsigned selected = select == CopySampleSelect::k0123 ? 4 :
-                            select == CopySampleSelect::k01 ? 2 : 1;
+        unsigned selected = select == CopySampleSelect::k0123 ? 4
+                            : select == CopySampleSelect::k01 ? 2
+                                                              : 1;
         CHECK(transfer::CanAverageSamples(count, select, native) ==
               (selected > 1 && selected == physical_count && selected == (1u << uint32_t(count))));
       }

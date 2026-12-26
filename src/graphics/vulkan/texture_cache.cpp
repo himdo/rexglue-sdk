@@ -884,7 +884,7 @@ bool VulkanTextureCache::PrepareDirectResolve(const draw_util::ResolveInfo& reso
 }
 
 bool VulkanTextureCache::VulkanTexture::NeedsTransferBarrier(uint32_t first_level,
-                                                               uint32_t last_level) {
+                                                             uint32_t last_level) {
   const bool continuing = SetUsage(Usage::kTransferDestination) == Usage::kTransferDestination;
   return texture_transfer::RecordWrite(written_levels_, continuing, first_level, last_level);
 }
@@ -3099,8 +3099,7 @@ bool VulkanTextureCache::Initialize() {
       return (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) != 0;
     };
     direct_resolve_blit_from_8888_supported_ = can_blit_from(VK_FORMAT_R8G8B8A8_UNORM);
-    direct_resolve_blit_from_2101010_supported_ =
-        can_blit_from(VK_FORMAT_A8B8G8R8_UNORM_PACK32);
+    direct_resolve_blit_from_2101010_supported_ = can_blit_from(VK_FORMAT_A8B8G8R8_UNORM_PACK32);
     auto can_blit_to = [&](xenos::TextureFormat guest_format, VkFormat expected_format) {
       if (host_formats_[uint32_t(guest_format)].format_unsigned.format != expected_format) {
         return false;

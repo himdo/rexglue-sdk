@@ -1384,10 +1384,10 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
         direct_convert_samples[0] = 0;
       } else if (edram_info.msaa_samples == xenos::MsaaSamples::k2X) {
         // Unlike a fixed-function resolve, this shader selects its samples.
-        const int32_t host_0 = int32_t(draw_util::GetD3D10SampleIndexForGuest2xMSAA(
-            0, msaa_2x_attachments_supported_));
-        const int32_t host_1 = int32_t(draw_util::GetD3D10SampleIndexForGuest2xMSAA(
-            1, msaa_2x_attachments_supported_));
+        const int32_t host_0 = int32_t(
+            draw_util::GetD3D10SampleIndexForGuest2xMSAA(0, msaa_2x_attachments_supported_));
+        const int32_t host_1 = int32_t(
+            draw_util::GetD3D10SampleIndexForGuest2xMSAA(1, msaa_2x_attachments_supported_));
         if (sample_select == xenos::CopySampleSelect::k0) {
           samples_ok = true;
           direct_convert_samples[0] = host_0;
