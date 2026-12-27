@@ -26,7 +26,7 @@ namespace rex::perf {
 namespace {
 
 constexpr uint32_t kZones = kFrameZoneCount;
-constexpr uint32_t kDefaultCapacity = 4096;  // about 68 s at 60 FPS, 650 KB
+constexpr uint32_t kDefaultCapacity = 4096;  // about 68 s at 60 FPS, 690 KB
 
 constexpr const char* kZoneNames[] = {
     "idle",
@@ -103,20 +103,17 @@ ThreadBlock* AcquireBlock() {
   return block;
 }
 
-struct FrameRow {
-  uint64_t index;
-  uint64_t end_us;  // since the first recorded frame
-  uint32_t frame_us;
-  uint32_t self_us;  // section time on the thread that ended the frame
-  uint32_t zone_us[kZones];
-  uint32_t zone_calls[kZones];
-};
+// A row is exactly what rex_frame_recorder_read hands out.
+using FrameRow = FrameRecord;
 
 struct Recorder {
   std::mutex mutex;
   std::vector<FrameRow> rows;  // ring, sized on first use
   uint32_t capacity = kDefaultCapacity;
   uint64_t written = 0;  // rows ever written; the ring holds the last `capacity`
+  // Changes on every reset, so a reader's cursor from before it starts over.
+  // Starts at 1: a zeroed cursor never matches, and so starts at the oldest row.
+  uint64_t generation = 1;
   uint64_t frame_index = 0;
   bool have_last = false;
   bool have_epoch = false;
@@ -175,7 +172,7 @@ std::string ToCsv(const std::vector<FrameRow>& rows) {
     text += std::string(",") + kZoneNames[z] + "_ms";
   for (uint32_t z = 0; z < kZones; ++z)
     text += std::string(",") + kZoneNames[z] + "_n";
-  text += '\n';
+  text += ",texture_loads,upload_kb,shaders,pipelines\n";
   // A spike is a frame that took more than twice the median of the file.
   const uint64_t spike_us = uint64_t(MedianFrameUs(rows)) * 2;
   char buffer[64];
@@ -194,7 +191,10 @@ std::string ToCsv(const std::vector<FrameRow>& rows) {
       std::snprintf(buffer, sizeof(buffer), ",%u", row.zone_calls[z]);
       text += buffer;
     }
-    text += '\n';
+    std::snprintf(buffer, sizeof(buffer), ",%u,%u,%u,%u\n", row.events.texture_loads,
+                  row.events.upload_kb, row.events.shader_translations,
+                  row.events.pipelines_created);
+    text += buffer;
   }
   return text;
 }
@@ -250,6 +250,10 @@ const char* rex_frame_zone_name(uint32_t zone) {
 }
 
 void rex_frame_recorder_end_frame() {
+  rex_frame_recorder_end_frame_events(nullptr);
+}
+
+void rex_frame_recorder_end_frame_events(const FrameEventCounts* events) {
   const uint32_t level = g_level.load(std::memory_order_relaxed);
   std::lock_guard<std::mutex> lock(g.mutex);
   if (level == 0) {
@@ -309,7 +313,31 @@ void rex_frame_recorder_end_frame() {
     row.zone_us[z] = SaturateU32(static_cast<double>(zone_ticks[z]) * us_per_tick);
     row.zone_calls[z] = zone_calls[z] > 0xFFFFFFFFull ? 0xFFFFFFFFu : uint32_t(zone_calls[z]);
   }
+  row.events = events ? *events : FrameEventCounts{};
   ++g.written;
+}
+
+uint32_t rex_frame_recorder_read(FrameRecorderCursor* cursor, FrameRecord* out,
+                                 uint32_t max_frames) {
+  if (!cursor || !out || !max_frames)
+    return 0;
+  std::lock_guard<std::mutex> lock(g.mutex);
+  const uint64_t held = std::min<uint64_t>(g.written, g.rows.size());
+  const uint64_t oldest = g.written - held;
+  if (cursor->generation != g.generation) {
+    // A new reader, or the recorder was reset since this one last read.
+    cursor->generation = g.generation;
+    cursor->next = oldest;
+  } else if (cursor->next < oldest) {
+    cursor->dropped += oldest - cursor->next;
+    cursor->next = oldest;
+  }
+  const uint64_t count = std::min<uint64_t>(g.written - cursor->next, max_frames);
+  for (uint64_t i = 0; i < count; ++i) {
+    out[i] = g.rows[static_cast<size_t>((cursor->next + i) % g.rows.size())];
+  }
+  cursor->next += count;
+  return static_cast<uint32_t>(count);
 }
 
 uint32_t rex_frame_recorder_dump(const char* path_utf8, uint32_t wait) {
@@ -396,6 +424,7 @@ void rex_frame_recorder_reset(uint32_t capacity) {
   g.rows.clear();
   g.rows.shrink_to_fit();
   g.written = 0;
+  ++g.generation;
   g.frame_index = 0;
   g.have_last = false;
   g.have_epoch = false;
