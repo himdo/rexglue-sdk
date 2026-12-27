@@ -17,6 +17,7 @@
 #include <thread>
 #include <vector>
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <rex/perf/frame_recorder.h>
@@ -340,10 +341,11 @@ TEST_CASE("frame recorder CSV", "[perf][frame_recorder]") {
 
   SECTION("has a column of time and a column of counts per zone") {
     const Csv csv = Dump("rex-frame-recorder-columns.csv");
-    CHECK(csv.header.size() == 5 + 2 * kFrameZoneCount);
+    CHECK(csv.header.size() == 5 + 2 * kFrameZoneCount + 4);
     CHECK(csv.header[0] == "frame");
     CHECK(csv.Column("draw_ms") > 0);
-    CHECK(csv.Column("draw_shared_memory_n") == csv.header.size() - 1);
+    CHECK(csv.Column("draw_shared_memory_n") == csv.header.size() - 5);
+    CHECK(csv.Column("pipelines") == csv.header.size() - 1);
     REQUIRE(csv.rows.size() == 6);
     for (const auto& row : csv.rows)
       CHECK(row.size() == csv.header.size());
@@ -426,5 +428,168 @@ TEST_CASE("frame recorder with many threads", "[perf][frame_recorder]") {
     }
     rex_frame_recorder_end_frame();
     CHECK(Summary().zone_calls_mean[Index(FrameZone::kCopy)] == 8.0f);
+  }
+}
+
+namespace {
+
+// Every frame `cursor` hasn't read yet, `batch` at a time.
+std::vector<FrameRecord> ReadAll(FrameRecorderCursor& cursor, uint32_t batch = 64) {
+  std::vector<FrameRecord> frames;
+  std::vector<FrameRecord> buffer(batch);
+  for (;;) {
+    const uint32_t got = rex_frame_recorder_read(&cursor, buffer.data(), batch);
+    frames.insert(frames.end(), buffer.begin(), buffer.begin() + got);
+    if (got < batch)
+      return frames;
+  }
+}
+
+void EndFrames(int count) {
+  for (int frame = 0; frame < count; ++frame)
+    rex_frame_recorder_end_frame();
+}
+
+}  // namespace
+
+TEST_CASE("frame recorder read", "[perf][frame_recorder]") {
+  SECTION("a new reader starts at the oldest frame held") {
+    Fresh fresh(1);
+    EndFrames(6);  // five frames, 0 to 4
+    FrameRecorderCursor cursor{};
+    const auto frames = ReadAll(cursor);
+    REQUIRE(frames.size() == 5);
+    CHECK(frames.front().index == 0);
+    CHECK(frames.back().index == 4);
+    CHECK(cursor.dropped == 0);
+  }
+
+  SECTION("a reader gets only the frames it hasn't seen") {
+    Fresh fresh(1);
+    EndFrames(4);
+    FrameRecorderCursor cursor{};
+    CHECK(ReadAll(cursor).size() == 3);
+    CHECK(ReadAll(cursor).empty());
+    EndFrames(2);
+    const auto frames = ReadAll(cursor);
+    REQUIRE(frames.size() == 2);
+    CHECK(frames[0].index == 3);
+    CHECK(frames[1].index == 4);
+  }
+
+  SECTION("a read takes at most max_frames, and the next one goes on from there") {
+    Fresh fresh(1);
+    EndFrames(8);  // seven frames
+    FrameRecorderCursor cursor{};
+    FrameRecord buffer[3];
+    CHECK(rex_frame_recorder_read(&cursor, buffer, 3) == 3);
+    CHECK(buffer[2].index == 2);
+    CHECK(rex_frame_recorder_read(&cursor, buffer, 3) == 3);
+    CHECK(buffer[0].index == 3);
+    CHECK(rex_frame_recorder_read(&cursor, buffer, 3) == 1);
+    CHECK(buffer[0].index == 6);
+    CHECK(rex_frame_recorder_read(&cursor, buffer, 3) == 0);
+  }
+
+  SECTION("frames overwritten before they were read are counted as dropped") {
+    Fresh fresh(1, 4);
+    EndFrames(3);  // two frames
+    FrameRecorderCursor cursor{};
+    CHECK(ReadAll(cursor).size() == 2);
+    EndFrames(7);  // frames 2 to 8; the ring keeps 5 to 8
+    const auto frames = ReadAll(cursor);
+    REQUIRE(frames.size() == 4);
+    CHECK(frames.front().index == 5);
+    CHECK(cursor.dropped == 3);
+  }
+
+  SECTION("after a reset the reader starts again from the oldest frame") {
+    Fresh fresh(1);
+    EndFrames(10);
+    FrameRecorderCursor cursor{};
+    CHECK(ReadAll(cursor).size() == 9);
+    rex_frame_recorder_reset(0);
+    EndFrames(3);  // two frames, numbered from 0 again
+    const auto frames = ReadAll(cursor);
+    REQUIRE(frames.size() == 2);
+    CHECK(frames.front().index == 0);
+    CHECK(cursor.dropped == 0);
+  }
+
+  SECTION("the rows match the summary") {
+    Fresh fresh(1);
+    rex_frame_recorder_end_frame();
+    {
+      REX_FRAME_ZONE(kDraw);
+      std::this_thread::sleep_for(10ms);
+    }
+    rex_frame_recorder_end_frame();
+    FrameRecorderCursor cursor{};
+    const auto frames = ReadAll(cursor);
+    REQUIRE(frames.size() == 1);
+    CHECK(frames[0].zone_calls[Index(FrameZone::kDraw)] == 1);
+    CHECK(frames[0].zone_us[Index(FrameZone::kDraw)] >= 9000);
+    CHECK(frames[0].frame_us >= frames[0].zone_us[Index(FrameZone::kDraw)]);
+    CHECK(frames[0].frame_us / 1000.0f == Catch::Approx(Summary().frame_ms_mean).margin(0.01));
+  }
+
+  SECTION("refuses a missing cursor, buffer or size") {
+    Fresh fresh(1);
+    EndFrames(3);
+    FrameRecorderCursor cursor{};
+    FrameRecord buffer[2];
+    CHECK(rex_frame_recorder_read(nullptr, buffer, 2) == 0);
+    CHECK(rex_frame_recorder_read(&cursor, nullptr, 2) == 0);
+    CHECK(rex_frame_recorder_read(&cursor, buffer, 0) == 0);
+    // None of them moved the cursor.
+    CHECK(ReadAll(cursor).size() == 2);
+  }
+
+  SECTION("with the recorder off there is nothing to read") {
+    Fresh fresh(0);
+    EndFrames(5);
+    FrameRecorderCursor cursor{};
+    CHECK(ReadAll(cursor).empty());
+  }
+}
+
+TEST_CASE("frame recorder events", "[perf][frame_recorder]") {
+  Fresh fresh(1);
+  rex_frame_recorder_end_frame();
+  const FrameEventCounts busy{3, 2048, 1, 2};
+  rex_frame_recorder_end_frame_events(&busy);
+  rex_frame_recorder_end_frame();
+  rex_frame_recorder_end_frame_events(nullptr);
+
+  SECTION("a frame keeps the events it was ended with") {
+    FrameRecorderCursor cursor{};
+    const auto frames = ReadAll(cursor);
+    REQUIRE(frames.size() == 3);
+    CHECK(frames[0].events.texture_loads == 3);
+    CHECK(frames[0].events.upload_kb == 2048);
+    CHECK(frames[0].events.shader_translations == 1);
+    CHECK(frames[0].events.pipelines_created == 2);
+  }
+
+  SECTION("a frame ended without events has none") {
+    FrameRecorderCursor cursor{};
+    const auto frames = ReadAll(cursor);
+    REQUIRE(frames.size() == 3);
+    for (size_t i = 1; i < frames.size(); ++i) {
+      CHECK(frames[i].events.texture_loads == 0);
+      CHECK(frames[i].events.upload_kb == 0);
+      CHECK(frames[i].events.shader_translations == 0);
+      CHECK(frames[i].events.pipelines_created == 0);
+    }
+  }
+
+  SECTION("the CSV has a column per event") {
+    const Csv csv = Dump("rex-frame-recorder-events.csv");
+    REQUIRE(csv.rows.size() == 3);
+    CHECK(csv.Number(0, "texture_loads") == 3);
+    CHECK(csv.Number(0, "upload_kb") == 2048);
+    CHECK(csv.Number(0, "shaders") == 1);
+    CHECK(csv.Number(0, "pipelines") == 2);
+    CHECK(csv.Number(1, "pipelines") == 0);
   }
 }
