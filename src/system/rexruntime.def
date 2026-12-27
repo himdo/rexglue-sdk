@@ -28,7 +28,9 @@ EXPORTS
 ?AddListener@Window@ui@rex@@QEAAXPEAVWindowListener@23@@Z
 rex_frame_recorder_dump
 rex_frame_recorder_end_frame
+rex_frame_recorder_end_frame_events
 rex_frame_recorder_level_ptr
+rex_frame_recorder_read
 rex_frame_recorder_reset
 rex_frame_recorder_set_level
 rex_frame_recorder_summary
