@@ -28,6 +28,15 @@ REXCVAR_DEFINE_INT32(
     audio_maxqframes, 8, "Audio",
     "Max buffered audio frames (range 4-64). Lower reduces latency but may cause stuttering.");
 
+// The worker has a deadline every 256 samples (5.3 ms): each permit the device
+// returns must reach the guest's render callback before the device drains the
+// frames still queued. Under load a normal-priority thread can miss that, and
+// the miss is an audible gap. Only this thread is raised, not the process.
+REXCVAR_DEFINE_BOOL(audio_worker_high_priority, false, "Audio",
+                    "Run the audio worker thread at above-normal priority (Windows only). "
+                    "Can reduce dropouts when the CPU is busy")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 // As with normal Microsoft, there are like twelve different ways to access
 // the audio APIs. Early games use XMA*() methods almost exclusively to touch
 // decoders. Later games use XAudio*() and direct memory writes to the XMA
@@ -97,6 +106,16 @@ X_STATUS AudioSystem::Setup(system::KernelState* kernel_state) {
 }
 
 void AudioSystem::WorkerThreadMain() {
+#if REX_PLATFORM_WIN32
+  // POSIX set_priority asks for SCHED_FIFO, which needs privileges and is far
+  // stronger than wanted, so this stays Windows only.
+  if (REXCVAR_GET(audio_worker_high_priority)) {
+    if (auto* self = rex::thread::Thread::GetCurrentThread()) {
+      self->set_priority(rex::thread::ThreadPriority::kAboveNormal);
+    }
+  }
+#endif
+
   // Initialize driver and ringbuffer.
   Initialize();
 
@@ -110,6 +129,8 @@ void AudioSystem::WorkerThreadMain() {
                                        std::chrono::milliseconds(500));
     if (result.first == rex::thread::WaitResult::kFailed) {
       REXAPU_WARN("AudioWorker: WaitAny failed");
+      // Without a pause a persistent failure spins this thread at 100%.
+      rex::thread::Sleep(std::chrono::milliseconds(1));
       continue;
     }
 
@@ -129,8 +150,6 @@ void AudioSystem::WorkerThreadMain() {
       continue;
     }
 
-    // Number of clients pumped
-    bool pumped = false;
     if (result.first == rex::thread::WaitResult::kSuccess) {
       auto index = result.second;
 
@@ -155,18 +174,16 @@ void AudioSystem::WorkerThreadMain() {
       } else {
         REXAPU_DEBUG("AudioWorker: semaphore signaled for client {} but callback is 0", index);
       }
-
-      pumped = true;
     }
 
     if (!worker_running_) {
       break;
     }
 
-    if (!pumped) {
-      SCOPE_profile_cpu_i("apu", "Sleep");
-      rex::thread::Sleep(std::chrono::milliseconds(500));
-    }
+    // A timeout or an APC ended the wait without a client to pump. The wait
+    // itself already did the waiting, so wait again right away: any sleep
+    // here would leave a permit the device returns meanwhile unserviced for
+    // that long, and the guest would mix nothing until it ended.
   }
   worker_running_ = false;
 
