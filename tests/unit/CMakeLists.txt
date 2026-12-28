@@ -13,6 +13,7 @@ add_executable(unit_tests
     graphics/hdr_output_test.cpp
     graphics/vertex_buffer_residency_test.cpp
     graphics/shader_constant_overrides_test.cpp
+    graphics/descriptor_set_bind_merge_test.cpp
     core/hash_test.cpp
     core/stream_test.cpp
     core/chrono_test.cpp
