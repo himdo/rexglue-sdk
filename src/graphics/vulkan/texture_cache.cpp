@@ -711,7 +711,7 @@ void VulkanTextureCache::GetDirectResolveLevels(
 
 bool VulkanTextureCache::PrepareDirectResolve(const draw_util::ResolveInfo& resolve_info,
                                               uint32_t width, uint32_t height,
-                                              bool& only_dependents_out) {
+                                              bool check_dependents, bool& only_dependents_out) {
   direct_resolve_targets_.clear();
   only_dependents_out = false;
   if (IsDrawResolutionScaled() || !width || !height) {
@@ -836,6 +836,10 @@ bool VulkanTextureCache::PrepareDirectResolve(const draw_util::ResolveInfo& reso
     return false;
   }
   direct_resolve_rb_swap_ = rb_swap;
+  if (!check_dependents) {
+    // The memory is written anyway.
+    return true;
+  }
   // Anything else holding data loaded from this memory needs the memory
   // written (which makes it reload).
   bool only_dependents = GetTexturesWatchingRange(resolve_info.copy_dest_extent_start,

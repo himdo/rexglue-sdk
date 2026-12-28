@@ -52,6 +52,9 @@
 #include <rex/ui/vulkan/util.h>
 
 #include "vertex_buffer_request_batch.h"
+#include "index_buffer_binding.h"
+#include "constant_register_copy.h"
+#include "vertex_buffer_residency.h"
 #include "../fable2/fable2_draw_hacks.h"
 #include "descriptor_set_bind_merge.h"
 
@@ -69,6 +72,11 @@ REXCVAR_DEFINE_BOOL(vulkan_async_submit, true, "GPU/Vulkan",
 REXCVAR_DEFINE_BOOL(vulkan_skip_unused_index_address, true, "GPU/Vulkan",
                     "Don't re-upload the system constants for an index buffer address that the "
                     "draw's vertex shader doesn't read");
+REXCVAR_DEFINE_BOOL(vulkan_reuse_index_buffer_binding, false, "GPU/Vulkan",
+                    "Bind guest memory as the index buffer once, at offset 0, and select each "
+                    "draw's indices with firstIndex, instead of binding it again at the address "
+                    "of the indices for every indexed draw")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(vulkan_reuse_texture_descriptor_sets, true, "GPU/Vulkan",
                     "Reuse a texture descriptor set written earlier in the submission when a "
                     "draw needs identical contents");
@@ -859,8 +867,9 @@ void VulkanCommandProcessor::InvalidateVertexBufferResidencyRange(uint32_t first
     return;
   }
   last_vfetch = std::min(last_vfetch, uint32_t(vertex_buffer_states_.size() - 1));
-  for (uint32_t vfetch_index = first_vfetch; vfetch_index <= last_vfetch; ++vfetch_index) {
-    InvalidateVertexBufferResidency(vfetch_index);
+  // A word of bits at a time instead of bit by bit.
+  for (uint32_t word = first_vfetch >> 6; word <= last_vfetch >> 6; ++word) {
+    vertex_buffers_in_sync_[word] &= ~VertexFetchRangeWordMask(word, first_vfetch, last_vfetch);
   }
 }
 
@@ -2493,6 +2502,12 @@ void VulkanCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
   }
 }
 
+REXCVAR_DEFINE_BOOL(vulkan_skip_unchanged_constants, false, "GPU/Vulkan",
+                    "Keep the float and bool/loop constant buffers when a guest bulk write of "
+                    "constant registers only repeats the values they already hold, instead of "
+                    "uploading the buffers again for the next draw")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
                                                    uint32_t num_registers) {
   if (!num_registers) {
@@ -2526,9 +2541,30 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
     return (usage_map[last_word] & last_mask) != 0;
   };
 
+  // Writes the registers and returns whether the buffers of clean_buffers have
+  // to be checked for invalidation. With vulkan_skip_unchanged_constants, and
+  // if any of them is up to date (holds what the registers hold), they don't
+  // when the write changed no register: a write that only repeats the values
+  // leaves an up-to-date buffer up to date.
+  auto copy_constants = [&](uint32_t clean_buffers) -> bool {
+    uint32_t* dest = register_file_->values + start_index;
+    if (!(current_constant_buffers_up_to_date_ & clean_buffers) ||
+        !REXCVAR_GET(vulkan_skip_unchanged_constants)) {
+      memory::copy_and_swap(dest, base, num_registers);
+      return true;
+    }
+    return CopyAndSwapRegistersReportingChange(dest, base, num_registers);
+  };
+
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
-    memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
+    // The buffers are only invalidated with a frame open (below).
+    constexpr uint32_t kFloatBuffers =
+        (UINT32_C(1) << SpirvShaderTranslator::kConstantBufferFloatVertex) |
+        (UINT32_C(1) << SpirvShaderTranslator::kConstantBufferFloatPixel);
+    if (!copy_constants(frame_open_ ? kFloatBuffers : 0)) {
+      return;
+    }
     if (frame_open_) {
       uint32_t first_float_constant = (start_index - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
       uint32_t last_float_constant = (end_index - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
@@ -2556,9 +2592,11 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
 
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31) {
-    memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
-    current_constant_buffers_up_to_date_ &=
-        ~(UINT32_C(1) << SpirvShaderTranslator::kConstantBufferBoolLoop);
+    constexpr uint32_t kBoolLoopBuffer = UINT32_C(1)
+                                         << SpirvShaderTranslator::kConstantBufferBoolLoop;
+    if (copy_constants(kBoolLoopBuffer)) {
+      current_constant_buffers_up_to_date_ &= ~kBoolLoopBuffer;
+    }
     return;
   }
 
@@ -4546,6 +4584,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->constant_register_map();
   for (uint32_t i = 0; i < rex::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
     uint32_t vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
+    // Usually every used slot is still in sync (the fetch constants were not
+    // written since the last draw): skip the word without visiting its bits.
+    // The bits are still checked one by one below otherwise.
+    if (!VertexFetchSlotsOutOfSync(vertex_buffers_in_sync_, i, vfetch_bits_remaining)) {
+      continue;
+    }
     uint32_t j;
     while (rex::bit_scan_forward(vfetch_bits_remaining, &j)) {
       vfetch_bits_remaining &= ~(uint32_t(1) << j);
@@ -4701,6 +4745,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     deferred_command_buffer_->CmdVkDraw(primitive_processing_result.host_draw_vertex_count, 1, 0, 0);
   } else {
     std::pair<VkBuffer, VkDeviceSize> index_buffer;
+    bool index_buffer_is_guest_memory = false;
     switch (primitive_processing_result.index_buffer_type) {
       case PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA:
         if (guest_dma_index_scratch_buffer.buffer() != VK_NULL_HANDLE) {
@@ -4709,6 +4754,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         } else {
           index_buffer.first = shared_memory_->buffer();
           index_buffer.second = primitive_processing_result.guest_index_base;
+          index_buffer_is_guest_memory = true;
         }
         break;
       case PrimitiveProcessor::ProcessedIndexBufferType::kHostConverted:
@@ -4724,13 +4770,25 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         assert_unhandled_case(primitive_processing_result.index_buffer_type);
         return draw_fail("unexpected_index_buffer_type");
     }
-    deferred_command_buffer_->CmdVkBindIndexBuffer(
-        index_buffer.first, index_buffer.second,
-        primitive_processing_result.host_index_format == xenos::IndexFormat::kInt16
-            ? VK_INDEX_TYPE_UINT16
-            : VK_INDEX_TYPE_UINT32);
-    deferred_command_buffer_->CmdVkDrawIndexed(primitive_processing_result.host_draw_vertex_count, 1,
-                                              0, 0, 0);
+    // This is the only index buffer binding in the guest command buffer, so
+    // bound_index_buffer_ knows what is bound since BeginSubmission.
+    const bool index_32bit =
+        primitive_processing_result.host_index_format != xenos::IndexFormat::kInt16;
+    IndexBufferBindingState<VkBuffer> index_binding{bound_index_buffer_,
+                                                    bound_index_buffer_index_size_};
+    const IndexBufferBindPlan index_bind = PlanIndexBufferBind(
+        index_binding, REXCVAR_GET(vulkan_reuse_index_buffer_binding), index_buffer_is_guest_memory,
+        index_buffer.first, index_32bit ? 4u : 2u, uint64_t(index_buffer.second),
+        primitive_processing_result.host_draw_vertex_count, uint64_t(SharedMemory::kBufferSize));
+    bound_index_buffer_ = index_binding.buffer;
+    bound_index_buffer_index_size_ = index_binding.index_size;
+    if (index_bind.bind) {
+      deferred_command_buffer_->CmdVkBindIndexBuffer(
+          index_buffer.first, VkDeviceSize(index_bind.offset),
+          index_32bit ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+    }
+    deferred_command_buffer_->CmdVkDrawIndexed(primitive_processing_result.host_draw_vertex_count,
+                                               1, index_bind.first_index, 0, 0);
   }
 
   // Invalidate textures in memexported memory and watch for changes.
@@ -5881,6 +5939,8 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     current_external_compute_pipeline_ = VK_NULL_HANDLE;
     current_guest_graphics_pipeline_layout_ = nullptr;
     current_graphics_descriptor_sets_bound_up_to_date_ = 0;
+    bound_index_buffer_ = VK_NULL_HANDLE;
+    bound_index_buffer_index_size_ = 0;
 
     primitive_processor_->BeginSubmission();
 

@@ -22,6 +22,8 @@
 #include <rex/math.h>
 #include <rex/memory.h>
 
+#include "shared_memory_upload_ranges.h"
+
 // Off by default: in Fable II it made distant scenery textures (a castle)
 // flicker every frame, so some changes to texture memory are only caught
 // because the widened invalidation around unrelated writes reloads them.
@@ -615,17 +617,7 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
 
   upload_ranges_.clear();
   auto append_upload_range = [this](uint32_t page_start, uint32_t page_count) {
-    if (!page_count) {
-      return;
-    }
-    if (!upload_ranges_.empty()) {
-      std::pair<uint32_t, uint32_t>& last_upload_range = upload_ranges_.back();
-      if (last_upload_range.first + last_upload_range.second == page_start) {
-        last_upload_range.second += page_count;
-        return;
-      }
-    }
-    upload_ranges_.emplace_back(page_start, page_count);
+    AppendUploadPageRange(upload_ranges_, page_start, page_count);
   };
   {
     auto global_lock = global_critical_region_.Acquire();
