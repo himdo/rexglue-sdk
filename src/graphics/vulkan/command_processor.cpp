@@ -52,6 +52,8 @@
 #include <rex/ui/vulkan/util.h>
 
 #include "index_buffer_binding.h"
+#include "constant_register_copy.h"
+#include "vertex_buffer_residency.h"
 #include "../fable2/fable2_draw_hacks.h"
 #include "descriptor_set_bind_merge.h"
 
@@ -858,8 +860,9 @@ void VulkanCommandProcessor::InvalidateVertexBufferResidencyRange(uint32_t first
     return;
   }
   last_vfetch = std::min(last_vfetch, uint32_t(vertex_buffer_states_.size() - 1));
-  for (uint32_t vfetch_index = first_vfetch; vfetch_index <= last_vfetch; ++vfetch_index) {
-    InvalidateVertexBufferResidency(vfetch_index);
+  // A word of bits at a time instead of bit by bit.
+  for (uint32_t word = first_vfetch >> 6; word <= last_vfetch >> 6; ++word) {
+    vertex_buffers_in_sync_[word] &= ~VertexFetchRangeWordMask(word, first_vfetch, last_vfetch);
   }
 }
 
@@ -2492,6 +2495,12 @@ void VulkanCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
   }
 }
 
+REXCVAR_DEFINE_BOOL(vulkan_skip_unchanged_constants, false, "GPU/Vulkan",
+                    "Keep the float and bool/loop constant buffers when a guest bulk write of "
+                    "constant registers only repeats the values they already hold, instead of "
+                    "uploading the buffers again for the next draw")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
                                                    uint32_t num_registers) {
   if (!num_registers) {
@@ -2525,9 +2534,30 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
     return (usage_map[last_word] & last_mask) != 0;
   };
 
+  // Writes the registers and returns whether the buffers of clean_buffers have
+  // to be checked for invalidation. With vulkan_skip_unchanged_constants, and
+  // if any of them is up to date (holds what the registers hold), they don't
+  // when the write changed no register: a write that only repeats the values
+  // leaves an up-to-date buffer up to date.
+  auto copy_constants = [&](uint32_t clean_buffers) -> bool {
+    uint32_t* dest = register_file_->values + start_index;
+    if (!(current_constant_buffers_up_to_date_ & clean_buffers) ||
+        !REXCVAR_GET(vulkan_skip_unchanged_constants)) {
+      memory::copy_and_swap(dest, base, num_registers);
+      return true;
+    }
+    return CopyAndSwapRegistersReportingChange(dest, base, num_registers);
+  };
+
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
-    memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
+    // The buffers are only invalidated with a frame open (below).
+    constexpr uint32_t kFloatBuffers =
+        (UINT32_C(1) << SpirvShaderTranslator::kConstantBufferFloatVertex) |
+        (UINT32_C(1) << SpirvShaderTranslator::kConstantBufferFloatPixel);
+    if (!copy_constants(frame_open_ ? kFloatBuffers : 0)) {
+      return;
+    }
     if (frame_open_) {
       uint32_t first_float_constant = (start_index - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
       uint32_t last_float_constant = (end_index - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
@@ -2555,9 +2585,11 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
 
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31) {
-    memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
-    current_constant_buffers_up_to_date_ &=
-        ~(UINT32_C(1) << SpirvShaderTranslator::kConstantBufferBoolLoop);
+    constexpr uint32_t kBoolLoopBuffer = UINT32_C(1)
+                                         << SpirvShaderTranslator::kConstantBufferBoolLoop;
+    if (copy_constants(kBoolLoopBuffer)) {
+      current_constant_buffers_up_to_date_ &= ~kBoolLoopBuffer;
+    }
     return;
   }
 
@@ -4521,6 +4553,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->constant_register_map();
   for (uint32_t i = 0; i < rex::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
     uint32_t vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
+    // Usually every used slot is still in sync (the fetch constants were not
+    // written since the last draw): skip the word without visiting its bits.
+    // The bits are still checked one by one below otherwise.
+    if (!VertexFetchSlotsOutOfSync(vertex_buffers_in_sync_, i, vfetch_bits_remaining)) {
+      continue;
+    }
     uint32_t j;
     while (rex::bit_scan_forward(vfetch_bits_remaining, &j)) {
       vfetch_bits_remaining &= ~(uint32_t(1) << j);

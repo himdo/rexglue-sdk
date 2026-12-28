@@ -61,6 +61,18 @@ REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
                     "Render tessellation as wireframe")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(vulkan_pipeline_driver_cache, false, "GPU/Vulkan",
+                    "Give the driver an in-memory pipeline cache when creating graphics "
+                    "pipelines, so it can reuse compilation work between pipelines that share "
+                    "shaders. Kept for the session only, never written to disk")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DEFINE_BOOL(vulkan_skip_placeholder_on_wait, false, "GPU/Vulkan",
+                    "With async_shader_compilation and async_pipeline_wait, create a new "
+                    "pipeline directly instead of first creating a placeholder pipeline that the "
+                    "draw would never use, since the draw waits for the real one anyway")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 namespace rex::graphics::vulkan {
 
 namespace {
@@ -363,6 +375,22 @@ bool VulkanPipelineCache::Initialize() {
     REXGPU_WARN(
         "VulkanPipelineCache: Failed to create placeholder pixel shader - "
         "async placeholder hot-swap will be unavailable");
+  }
+
+  // Before the creation threads start, which use it.
+  if (REXCVAR_GET(vulkan_pipeline_driver_cache) && driver_pipeline_cache_ == VK_NULL_HANDLE) {
+    VkPipelineCacheCreateInfo pipeline_cache_create_info = {};
+    pipeline_cache_create_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    // No flags: Vulkan synchronizes the creation threads' use of it.
+    const VkResult pipeline_cache_result = vulkan_device->functions().vkCreatePipelineCache(
+        vulkan_device->device(), &pipeline_cache_create_info, nullptr, &driver_pipeline_cache_);
+    if (pipeline_cache_result != VK_SUCCESS) {
+      REXGPU_WARN(
+          "VulkanPipelineCache: Failed to create the driver pipeline cache (result={}), "
+          "creating pipelines without it",
+          int32_t(pipeline_cache_result));
+      driver_pipeline_cache_ = VK_NULL_HANDLE;
+    }
   }
 
   uint32_t logical_processor_count = rex::thread::logical_processor_count();
@@ -831,6 +859,10 @@ void VulkanPipelineCache::Shutdown() {
 
   ProcessDeferredPipelineDestructions(true);
 
+  // The creation threads have been joined.
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipelineCache, device,
+                                         driver_pipeline_cache_);
+
   // Destroy all pipelines.
   last_pipeline_ = nullptr;
   for (const auto& pipeline_pair : pipelines_) {
@@ -1127,20 +1159,6 @@ bool VulkanPipelineCache::ConfigurePipeline(
     }
   }
 
-  bool use_async = REXCVAR_GET(async_shader_compilation) && !creation_threads_.empty() &&
-                   pixel_shader && placeholder_pixel_shader_ != VK_NULL_HANDLE;
-  uint8_t async_priority = pipeline_util::kPriorityLowest;
-  if (use_async) {
-    uint32_t bound_rts =
-        pipeline_util::GetBoundRTMaskFromNormalizedColorMask(normalized_color_mask);
-    uint32_t shader_writes_color_targets =
-        pixel_shader ? pixel_shader->shader().writes_color_targets() : 0;
-    bool shader_writes_depth = pixel_shader ? pixel_shader->shader().writes_depth()
-                                            : normalized_depth_control.z_write_enable != 0;
-    async_priority = pipeline_util::CalculatePipelinePriority(
-        bound_rts, shader_writes_color_targets, shader_writes_depth);
-  }
-
   auto it = pipelines_.find(description);
   if (it != pipelines_.end()) {
     VkPipeline found_pipeline = it->second.pipeline.load(std::memory_order_acquire);
@@ -1170,6 +1188,26 @@ bool VulkanPipelineCache::ConfigurePipeline(
                                                      creation_arguments_real)) {
     pipelines_.erase(description);
     return false;
+  }
+
+  // Only needed for a new pipeline, not for one found above.
+  // The draw doesn't use a placeholder when it waits for the real pipeline
+  // (async_pipeline_wait), so with vulkan_skip_placeholder_on_wait the real one
+  // is created right away instead of after a placeholder.
+  const bool use_async =
+      REXCVAR_GET(async_shader_compilation) && !creation_threads_.empty() && pixel_shader &&
+      placeholder_pixel_shader_ != VK_NULL_HANDLE &&
+      !(REXCVAR_GET(vulkan_skip_placeholder_on_wait) && REXCVAR_GET(async_pipeline_wait));
+  uint8_t async_priority = pipeline_util::kPriorityLowest;
+  if (use_async) {
+    uint32_t bound_rts =
+        pipeline_util::GetBoundRTMaskFromNormalizedColorMask(normalized_color_mask);
+    uint32_t shader_writes_color_targets =
+        pixel_shader ? pixel_shader->shader().writes_color_targets() : 0;
+    bool shader_writes_depth = pixel_shader ? pixel_shader->shader().writes_depth()
+                                            : normalized_depth_control.z_write_enable != 0;
+    async_priority = pipeline_util::CalculatePipelinePriority(
+        bound_rts, shader_writes_color_targets, shader_writes_depth);
   }
 
   bool queued_async_creation = false;
@@ -1241,11 +1279,16 @@ void VulkanPipelineCache::GetPipelineAndLayoutByHandle(
     return;
   }
   const auto* pipeline = reinterpret_cast<const Pipeline*>(handle);
-  pipeline_out = pipeline->pipeline.load(std::memory_order_acquire);
-  pipeline_layout_out = pipeline->pipeline_layout.load(std::memory_order_acquire);
+  // EnsurePipelineCreated stores the real pipeline and its layout before it
+  // clears is_placeholder (release), so read the flag first (acquire): if it is
+  // already clear, the handles read after it are the real ones. Read the other
+  // way round, the placeholder handle could be paired with a clear flag and be
+  // drawn with as if it were the real pipeline.
   if (is_placeholder_out) {
     *is_placeholder_out = pipeline->is_placeholder.load(std::memory_order_acquire);
   }
+  pipeline_out = pipeline->pipeline.load(std::memory_order_acquire);
+  pipeline_layout_out = pipeline->pipeline_layout.load(std::memory_order_acquire);
 }
 
 bool VulkanPipelineCache::TranslateAnalyzedShader(SpirvShaderTranslator& translator,
@@ -3504,7 +3547,7 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
   if (!creating_placeholder) {
     CountFrameEvent(g_frame_events.pipelines_created);
   }
-  VkResult create_result = dfn.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1,
+  VkResult create_result = dfn.vkCreateGraphicsPipelines(device, driver_pipeline_cache_, 1,
                                                          &pipeline_create_info, nullptr, &pipeline);
   if (create_result != VK_SUCCESS) {
     uint64_t ps_hash = creation_arguments.pixel_shader
@@ -3713,12 +3756,18 @@ void VulkanPipelineCache::StorageWriteThread() {
     if (flush_shaders) {
       flush_shaders = false;
       assert_not_null(shader_storage_file_);
-      fflush(shader_storage_file_);
+      if (fflush(shader_storage_file_) != 0 || ferror(shader_storage_file_)) {
+        REXGPU_ERROR("VulkanPipelineCache: Failed to write the shader storage file");
+        clearerr(shader_storage_file_);
+      }
     }
     if (flush_pipelines) {
       flush_pipelines = false;
       assert_not_null(pipeline_storage_file_);
-      fflush(pipeline_storage_file_);
+      if (fflush(pipeline_storage_file_) != 0 || ferror(pipeline_storage_file_)) {
+        REXGPU_ERROR("VulkanPipelineCache: Failed to write the pipeline storage file");
+        clearerr(pipeline_storage_file_);
+      }
     }
 
     const Shader* shader = nullptr;
@@ -3726,9 +3775,9 @@ void VulkanPipelineCache::StorageWriteThread() {
     bool write_pipeline = false;
     {
       std::unique_lock<std::mutex> lock(storage_write_request_lock_);
-      if (storage_write_thread_shutdown_) {
-        return;
-      }
+      // On shutdown, the queued shaders and pipelines are still written (they
+      // would be compiled again in the next session otherwise):
+      // ShutdownShaderStorage waits for this thread before closing the files.
       if (!storage_write_shader_queue_.empty()) {
         shader = storage_write_shader_queue_.front();
         storage_write_shader_queue_.pop_front();
@@ -3746,6 +3795,14 @@ void VulkanPipelineCache::StorageWriteThread() {
         flush_pipelines = true;
       }
       if (!shader && !write_pipeline) {
+        // A flush taken above is work too: do it now, not after the next
+        // request wakes the thread.
+        if (flush_shaders || flush_pipelines) {
+          continue;
+        }
+        if (storage_write_thread_shutdown_) {
+          return;
+        }
         storage_write_request_cond_.wait(lock);
         continue;
       }
