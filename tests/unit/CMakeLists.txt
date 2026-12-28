@@ -12,6 +12,7 @@ add_executable(unit_tests
     core/vfs_overwrite_test.cpp
     graphics/hdr_output_test.cpp
     graphics/vertex_buffer_residency_test.cpp
+    graphics/shared_memory_upload_ranges_test.cpp
     graphics/shader_constant_overrides_test.cpp
     graphics/descriptor_set_bind_merge_test.cpp
     core/hash_test.cpp

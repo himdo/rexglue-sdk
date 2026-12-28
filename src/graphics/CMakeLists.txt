@@ -119,6 +119,34 @@ target_include_directories(rexgpu-xenos PRIVATE
 
 target_compile_options(rexgpu-xenos PRIVATE -Wno-unused-variable)
 
+# Fable II terrain tessellation, four vertices at a time: the four-lane form of
+# fable2/fable2_terrain_tess_vs.inc is generated into the build folder (it is
+# derived from a game shader, so it is not checked in). Without Python the
+# build still works and fable2_terrain_tess.cpp uses only the scalar path.
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    set(REXGPU_TERRAIN_SIMD_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/fable2")
+    set(REXGPU_TERRAIN_SIMD_INC "${REXGPU_TERRAIN_SIMD_DIR}/fable2_terrain_tess_vs_simd.inc")
+    set(REXGPU_TERRAIN_SIMD_SCRIPT "${REXGLUE_ROOT}/tools/generate_terrain_tess_simd.py")
+    set(REXGPU_TERRAIN_SCALAR_INC "${CMAKE_CURRENT_SOURCE_DIR}/fable2/fable2_terrain_tess_vs.inc")
+    add_custom_command(
+        OUTPUT "${REXGPU_TERRAIN_SIMD_INC}"
+        COMMAND "${Python3_EXECUTABLE}" "${REXGPU_TERRAIN_SIMD_SCRIPT}"
+                --source "${REXGPU_TERRAIN_SCALAR_INC}" --output "${REXGPU_TERRAIN_SIMD_INC}"
+        DEPENDS "${REXGPU_TERRAIN_SIMD_SCRIPT}" "${REXGPU_TERRAIN_SCALAR_INC}"
+        COMMENT "Generating fable2_terrain_tess_vs_simd.inc"
+        VERBATIM)
+    # Listing the output as a source makes the target's compiles wait for it.
+    target_sources(rexgpu-xenos PRIVATE "${REXGPU_TERRAIN_SIMD_INC}")
+    target_include_directories(rexgpu-xenos PRIVATE "${REXGPU_TERRAIN_SIMD_DIR}")
+    # Target-wide, so the precompiled header sees the same definitions.
+    target_compile_definitions(rexgpu-xenos PRIVATE REX_FABLE2_TERRAIN_TESS_SIMD=1)
+    set_source_files_properties(fable2/fable2_terrain_tess.cpp PROPERTIES
+        OBJECT_DEPENDS "${REXGPU_TERRAIN_SIMD_INC}")
+else()
+    message(STATUS "Python 3 not found: Fable II terrain tessellation uses only its scalar path")
+endif()
+
 rex_target_pch(rexgpu-xenos
     <mutex>
     <unordered_map>
