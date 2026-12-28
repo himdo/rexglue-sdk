@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include <rex/graphics/vertex_fetch_validity.h>
 #include <rex/memory.h>
 #include <rex/thread/mutex.h>
 
@@ -34,6 +35,21 @@ class SharedMemory {
   virtual void ClearCache();
   void SetSystemPageBlocksValidWithGpuDataWritten();
   void InvalidateAllPages();
+
+  void BeginVertexFetch(uint64_t (&synced)[2]) { vertex_fetch_validity_.BeginDraw(synced); }
+
+  // Only for a previously requested buffer with an unchanged descriptor.
+  bool IsVertexRangeResident(uint32_t start, uint32_t length) {
+    if (!length) {
+      return true;
+    }
+    if (start >= kBufferSize || length > kBufferSize - start) {
+      return false;
+    }
+    return VertexFetchValidity::PagesValid(system_page_flags_valid_.data(),
+                                           start >> page_size_log2_,
+                                           (start + length - 1) >> page_size_log2_);
+  }
 
   typedef void (*GlobalWatchCallback)(const std::unique_lock<std::recursive_mutex>& global_lock,
                                       void* context, uint32_t address_first, uint32_t address_last,
@@ -221,6 +237,7 @@ class SharedMemory {
   // Subset of valid pages containing data written by the GPU.
   std::vector<uint64_t> system_page_flags_valid_and_gpu_written_;
   uint32_t num_system_page_flags_ = 0;
+  VertexFetchValidity vertex_fetch_validity_;
   // Pages made writable again by a CPU write notification and not protected
   // since (see shared_memory_protect_ahead).
   std::vector<uint64_t> system_page_flags_unprotected_;
