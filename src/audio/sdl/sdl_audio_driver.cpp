@@ -226,9 +226,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
                                                           gain);
         }
       }
-      if (mute) {
-        std::memset(data, 0, len);
-      }
+      driver->ramp_.Output(data, channel_samples_, channels, mute);
       driver->pipe_.Pop();
       // The frame is consumed: nothing reads the slot after Pop(). Return its
       // permit now, so the guest can mix the next frame while SDL queues this
@@ -242,7 +240,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
       // ahead of the next real frame and delay it by up to 5 ms.
       const int samples = (std::min(len, additional_amount) + stride - 1) / stride;
       bytes = samples * stride;
-      std::memset(data, 0, bytes);
+      driver->ramp_.Missing(data, static_cast<unsigned>(samples), channels, mute);
     }
     if (!SDL_PutAudioStreamData(stream, data, bytes)) {
       REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
