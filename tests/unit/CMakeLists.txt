@@ -25,6 +25,7 @@ add_executable(unit_tests
     graphics/descriptor_set_bind_merge_test.cpp
     core/hash_test.cpp
     core/stream_test.cpp
+    core/stream_read_cache_test.cpp
     core/chrono_test.cpp
     ppc/import_function_test.cpp
     ppc/stack_test.cpp
@@ -48,6 +49,9 @@ target_sources(unit_tests PRIVATE
     graphics/vertex_fetch_validity_test.cpp
     ${PROJECT_SOURCE_DIR}/src/rexglue/ui/ui.cpp
     ${PROJECT_SOURCE_DIR}/src/rexglue/ui/progress.cpp
+    # Private to rexfilesystem and not in rexruntime's export table; compiled
+    # in directly (it has no SDK dependencies).
+    ${PROJECT_SOURCE_DIR}/src/filesystem/devices/stream_read_cache.cpp
 )
 
 target_include_directories(unit_tests PRIVATE
