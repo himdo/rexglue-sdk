@@ -132,6 +132,7 @@ rex_set_swap_color_grade
 ?GetFlagSource@cvar@rex@@YA?AW4Source@12@V?$basic_string_view@DU?$char_traits@D@std@@@std@@@Z
 ?GetForegroundDrawList@ImGui@@YAPEAUImDrawList@@XZ
 ?GetGuestTextureLayout@texture_util@graphics@rex@@YA?AUTextureGuestLayout@123@W4DataDimension@xenos@23@IIII_NW4TextureFormat@623@11I@Z
+?GetIO@ImGui@@YAAEAUImGuiIO@@XZ
 ?GetIO@ImGuiDrawer@ui@rex@@QEAAAEAUImGuiIO@@XZ
 ?GetLogger@rex@@YA?AV?$shared_ptr@Vlogger@spdlog@@@std@@XZ
 ?GetLoggerRaw@rex@@YAPEAVlogger@spdlog@@ULogCategoryId@1@@Z
@@ -236,7 +237,9 @@ rex_set_swap_color_grade
 ?SyncMemory@thread@rex@@YAXXZ
 ?Tell@filesystem@rex@@YA_JPEAU_iobuf@@@Z
 ?TerminateTitle@KernelState@system@rex@@QEAAXXZ
+?Text@ImGui@@YAXPEBDZZ
 ?TextDisabled@ImGui@@YAXPEBDZZ
+?TextUnformatted@ImGui@@YAXPEBD0@Z
 ?TextWrapped@ImGui@@YAXPEBDZZ
 ?TruncateStdioFile@filesystem@rex@@YA_NPEAU_iobuf@@_K@Z
 ?UnregisterBind@ui@rex@@YAXV?$basic_string_view@DU?$char_traits@D@std@@@std@@@Z
