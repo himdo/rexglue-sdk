@@ -31,6 +31,7 @@ add_executable(unit_tests
     system/guest_path_test.cpp
     system/file_position_test.cpp
     system/achievement_manager_test.cpp
+    graphics/d3d12_pipeline_storage_test.cpp
     system/function_dispatcher_test.cpp
     system/xsocket_address_test.cpp
     system/wait_storage_test.cpp
