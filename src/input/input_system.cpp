@@ -24,6 +24,11 @@
 #include <rex/input/xinput/xinput_input_driver.h>
 #include <rex/logging.h>
 
+#include "device_refresh.h"
+
+REXCVAR_DEFINE_BOOL(input_reuse_device_order, false, "Input",
+                    "Reuse assigned ordinals when input device enumeration is unchanged");
+
 REXCVAR_DEFINE_STRING(input_backend, "sdl", "Input", "Input backend: sdl, xinput")
     .allowed({"sdl", "xinput"});
 
@@ -97,13 +102,23 @@ void InputSystem::RefreshDevices() {
     }
   }
 
+  // Keep the new metadata and driver pointers even when IDs do not change.
+  // Local vectors remain safe if driver enumeration re-enters this method.
+  const bool reuse_order = REXCVAR_GET(input_reuse_device_order);
+  if (reuse_order && detail::ReuseDeviceOrder(devices_, seen)) {
+    devices_.swap(seen);
+    device_owners_.swap(owners);
+    return;
+  }
+
   // Carry forward ordinals already handed out, so a device keeps its guest user
   // when another pad is unplugged.
   bool changed = seen.size() != devices_.size();
   std::vector<bool> fresh(seen.size(), false);
   for (size_t i = 0; i < seen.size(); i++) {
-    auto existing = std::find_if(devices_.begin(), devices_.end(),
-                                 [&](const DeviceInfo& d) { return d.id == seen[i].id; });
+    auto existing = std::find_if(devices_.begin(), devices_.end(), [&](const DeviceInfo& d) {
+      return detail::CanCarryOrdinal(d, seen[i], reuse_order);
+    });
     if (existing != devices_.end()) {
       seen[i].ordinal = existing->ordinal;
       continue;

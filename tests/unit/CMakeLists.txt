@@ -35,6 +35,7 @@ add_executable(unit_tests
     system/xsocket_address_test.cpp
     system/wait_storage_test.cpp
     input/input_assignment_test.cpp
+    input/device_refresh_test.cpp
     codegen/codegen_writer_test.cpp
     codegen/output_partition_test.cpp
     codegen/output_stamp_test.cpp
