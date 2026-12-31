@@ -139,11 +139,14 @@ X_STATUS Entry::Rename(const std::filesystem::path& file_path) {
   // Store the string so split path string_views remain valid.
   const std::string path_str = rex::path_to_utf8(file_path);
   std::vector<std::string_view> path_parts = rex::string::utf8_split_path(path_str);
-  if (!path_parts.empty()) {
-    // Drop root path (for example, "game:").
-    path_parts.erase(path_parts.begin());
+  // The target is an Xbox path, even on POSIX. A trailing backslash
+  // is a separator, not a valid basename. Reject it before moving data.
+  if (path_parts.size() < 2 || path_str.back() == '\\' || path_str.back() == '/') {
+    return X_STATUS_INVALID_PARAMETER;
   }
+  path_parts.erase(path_parts.begin());  // Drop the guest device prefix.
 
+  auto global_lock = global_critical_region_.Acquire();
   X_STATUS status = RenameEntryInternal(path_parts);
   if (status != X_STATUS_SUCCESS) {
     return status;
@@ -152,7 +155,10 @@ X_STATUS Entry::Rename(const std::filesystem::path& file_path) {
   const std::string guest_path = rex::string::utf8_join_guest_paths(path_parts);
   absolute_path_ = rex::string::utf8_join_guest_paths(device_->mount_path(), guest_path);
   path_ = guest_path;
-  name_ = rex::path_to_utf8(file_path.filename());
+  // Use the same leaf as the host rename. On Linux, path::filename()
+  // would keep the device and backslashes, making GetChild miss this
+  // entry and the lazy host lookup register the same file a second time.
+  name_ = path_parts.back();
   return X_STATUS_SUCCESS;
 }
 

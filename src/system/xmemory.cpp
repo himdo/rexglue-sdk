@@ -27,6 +27,9 @@
 #include <rex/stream.h>
 #include <rex/system/function_dispatcher.h>
 #include <rex/system/mmio_handler.h>
+#if REX_PLATFORM_LINUX
+#include <rex/system/thread_state.h>
+#endif
 #include <rex/system/xmemory.h>
 #include <rex/thread.h>
 
@@ -549,6 +552,22 @@ bool Memory::AccessViolationCallback(std::unique_lock<std::recursive_mutex> glob
   uint32_t virtual_address = HostToGuestVirtual(host_address);
   BaseHeap* heap = LookupHeap(virtual_address);
   if (!heap || heap->heap_type() != memory::HeapType::kGuestPhysical) {
+#if REX_PLATFORM_LINUX
+    // The address alone (often 0x10) does not identify a guest caller.
+    // Reuse the existing unhandled-fault log. No guest memory dereference,
+    // symbol lookup or change to the exception disposition. LR is a return
+    // address, not necessarily the instruction responsible for the fault.
+    if (const auto* ts = runtime::ThreadState::Get(); ts && ts->memory() == this) {
+      const auto* ctx = ts->context();
+      REXSYS_ERROR(
+          "Unhandled guest access violation: {} of guest 0x{:08X} (host 0x{:016X}) on thread 0x{:X}"
+          " lr=0x{:08X} r1=0x{:08X} r3=0x{:08X} r4=0x{:08X} r5=0x{:08X} r11=0x{:08X}",
+          is_write ? "write" : "read", virtual_address, reinterpret_cast<uintptr_t>(host_address),
+          rex::thread::current_thread_id(), static_cast<uint32_t>(ctx->lr), ctx->r1.u32,
+          ctx->r3.u32, ctx->r4.u32, ctx->r5.u32, ctx->r11.u32);
+      return false;
+    }
+#endif
     REXSYS_ERROR(
         "Unhandled guest access violation: {} of guest 0x{:08X} (host 0x{:016X}) on thread 0x{:X}",
         is_write ? "write" : "read", virtual_address, reinterpret_cast<uintptr_t>(host_address),

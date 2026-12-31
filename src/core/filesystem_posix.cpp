@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <cerrno>
 #include <iostream>
 
 #include <fcntl.h>
@@ -189,7 +190,10 @@ class PosixFileHandle : public FileHandle {
   }
   bool Read(size_t file_offset, void* buffer, size_t buffer_length,
             size_t* out_bytes_read) override {
-    ssize_t out = pread(handle_, buffer, buffer_length, file_offset);
+    ssize_t out;
+    do {
+      out = pread(handle_, buffer, buffer_length, file_offset);
+    } while (out < 0 && errno == EINTR);
     if (out < 0) {
       *out_bytes_read = 0;
       return false;
@@ -199,7 +203,10 @@ class PosixFileHandle : public FileHandle {
   }
   bool Write(size_t file_offset, const void* buffer, size_t buffer_length,
              size_t* out_bytes_written) override {
-    ssize_t out = pwrite(handle_, buffer, buffer_length, file_offset);
+    ssize_t out;
+    do {
+      out = pwrite(handle_, buffer, buffer_length, file_offset);
+    } while (out < 0 && errno == EINTR);
     if (out < 0) {
       *out_bytes_written = 0;
       return false;
@@ -280,16 +287,28 @@ std::vector<FileInfo> ListFiles(const std::filesystem::path& path) {
       continue;
     }
 
-    FileInfo info;
+    // d_type may be DT_UNKNOWN, including for a save directory. Use the
+    // metadata for this name relative to the open directory. A vanished
+    // entry must never contribute uninitialized size or timestamps.
+    struct stat st{};
+    if (fstatat(dirfd(dir), ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+      continue;
+    }
+    if (S_ISLNK(st.st_mode)) {
+      // Preserve file links, but never recurse through directory links in
+      // HostPathDevice::PopulateEntry (a link may point at an ancestor).
+      if (fstatat(dirfd(dir), ent->d_name, &st, 0) != 0 || S_ISDIR(st.st_mode)) {
+        continue;
+      }
+    }
 
+    FileInfo info{};
     info.name = ent->d_name;
-    struct stat st;
-    stat((path / info.name).c_str(), &st);
     info.create_timestamp = convertUnixtimeToWinFiletime(st.st_ctime);
     info.access_timestamp = convertUnixtimeToWinFiletime(st.st_atime);
     info.write_timestamp = convertUnixtimeToWinFiletime(st.st_mtime);
     info.path = path;
-    if (ent->d_type == DT_DIR) {
+    if (S_ISDIR(st.st_mode)) {
       info.type = FileInfo::Type::kDirectory;
       info.total_size = 0;
     } else {

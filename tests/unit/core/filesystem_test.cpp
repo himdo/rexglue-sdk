@@ -125,3 +125,39 @@ TEST_CASE("OpenExisting failed read reports zero bytes", "[filesystem]") {
   CHECK_FALSE(handle->Read(0, buffer.data(), buffer.size(), &bytes_read));
   CHECK(bytes_read == 0);
 }
+
+#if defined(__linux__)
+TEST_CASE("POSIX directory scan preserves save folders and skips stale links", "[filesystem]") {
+  ScopedTempFile temp;
+  namespace fs = std::filesystem;
+  const auto root = fs::path(temp.path().string() + ".dir");
+  REQUIRE(fs::create_directory(root));
+  struct Cleanup {
+    fs::path root;
+    ~Cleanup() {
+      std::error_code ec;
+      fs::remove_all(root, ec);
+    }
+  } cleanup{root};
+  REQUIRE(fs::create_directory(root / "Hero000"));
+  fs::create_symlink(temp.path(), root / "file-link");
+  fs::create_directory_symlink(root, root / "loop");
+  fs::create_symlink(root / "missing", root / "stale");
+  auto entries = rex::filesystem::ListFiles(root);
+  REQUIRE(entries.size() == 2);
+  bool found_save = false, found_file = false;
+  for (const auto& entry : entries) {
+    if (entry.name == "Hero000") {
+      CHECK(entry.type == rex::filesystem::FileInfo::Type::kDirectory);
+      CHECK(entry.total_size == 0);
+      found_save = true;
+    } else if (entry.name == "file-link") {
+      CHECK(entry.type == rex::filesystem::FileInfo::Type::kFile);
+      CHECK(entry.total_size == kPayload.size());
+      found_file = true;
+    }
+  }
+  CHECK(found_save);
+  CHECK(found_file);
+}
+#endif

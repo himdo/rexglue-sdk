@@ -122,3 +122,48 @@ TEST_CASE("VFS overwrite of a file held open by a reader keeps the file", "[file
 
   CHECK(std::filesystem::exists(store.host_path()));
 }
+
+TEST_CASE("Renaming a save keeps one guest entry across a subsequent reopen", "[filesystem][vfs]") {
+  ScopedStore store;
+  auto* entry = store.vfs().ResolvePath(kGuestPath);
+  REQUIRE(entry != nullptr);
+  auto* parent = entry->parent();
+  REQUIRE(parent != nullptr);
+  const auto count = parent->child_count();
+
+  REQUIRE(entry->Rename(rex::to_path(R"(test:\mainsave.bin)")) == X_STATUS_SUCCESS);
+  CHECK(entry->name() == "mainsave.bin");
+  CHECK(entry->path() == "mainsave.bin");
+  CHECK_FALSE(std::filesystem::exists(store.host_path()));
+  CHECK(store.vfs().ResolvePath(kGuestPath) == nullptr);
+  CHECK(store.vfs().ResolvePath(R"(test:\MAINSAVE.BIN)") == entry);
+  CHECK(parent->child_count() == count);
+
+  rex::filesystem::File* reader = nullptr;
+  FileAction action = FileAction::kDoesNotExist;
+  REQUIRE(store.vfs().OpenFile(nullptr, R"(test:\mainsave.bin)", FileDisposition::kOpen,
+                               FileAccess::kGenericRead, false, true, &reader,
+                               &action) == X_STATUS_SUCCESS);
+  REQUIRE(reader != nullptr);
+  std::array<uint8_t, 8> buffer{};
+  size_t bytes = 0;
+  CHECK(reader->ReadSync(buffer, 0, &bytes) == X_STATUS_SUCCESS);
+  reader->Destroy();
+  CHECK(bytes == kOriginal.size());
+  CHECK(std::string_view(reinterpret_cast<char*>(buffer.data()), bytes) == kOriginal);
+  REQUIRE(entry->Rename(rex::to_path("test:/savegame.dat")) == X_STATUS_SUCCESS);
+  CHECK(store.vfs().ResolvePath(kGuestPath) == entry);
+  CHECK(store.vfs().ResolvePath(R"(test:\mainsave.bin)") == nullptr);
+  CHECK(parent->child_count() == count);
+}
+
+TEST_CASE("A rename without a guest leaf leaves the save intact", "[filesystem][vfs]") {
+  ScopedStore store;
+  auto* entry = store.vfs().ResolvePath(kGuestPath);
+  REQUIRE(entry != nullptr);
+  for (auto target : {"test:", "test:\\", "test:\\missing\\", "test:/missing/"}) {
+    CHECK(entry->Rename(rex::to_path(target)) == X_STATUS_INVALID_PARAMETER);
+    CHECK(store.vfs().ResolvePath(kGuestPath) == entry);
+    CHECK(std::filesystem::exists(store.host_path()));
+  }
+}

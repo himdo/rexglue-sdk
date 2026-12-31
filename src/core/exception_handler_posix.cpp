@@ -31,6 +31,11 @@
 
 #include <ucontext.h>
 
+#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID
+#include <link.h>
+#include <unistd.h>
+#endif
+
 namespace rex::arch {
 
 bool signal_handlers_installed_ = false;
@@ -48,6 +53,50 @@ constexpr size_t kMaxHandlerCount = 8;
 // All custom handlers, left-aligned and null terminated.
 // Executed in order.
 std::pair<ExceptionHandler::Handler, void*> handlers_[kMaxHandlerCount];
+
+#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID
+namespace {
+// Capture ELF load bias outside signal dispatch. The main executable stays
+// mapped for the lifetime of the process. Do not mistake a plugin PC for
+// an address in the recompiled guest.
+struct MainCode {
+  uintptr_t bias = 0;
+  uintptr_t begin = 0;
+  uintptr_t end = 0;
+};
+MainCode main_code;
+
+int FindMainCode(dl_phdr_info* info, size_t, void*) {
+  if (info->dlpi_name && *info->dlpi_name)
+    return 0;
+  for (size_t i = 0; i < info->dlpi_phnum; ++i) {
+    const auto& ph = info->dlpi_phdr[i];
+    if (ph.p_type == PT_LOAD && (ph.p_flags & PF_X)) {
+      const auto begin = info->dlpi_addr + ph.p_vaddr;
+      main_code = {info->dlpi_addr, begin, begin + ph.p_memsz};
+      break;
+    }
+  }
+  return 1;
+}
+
+// No allocation, symbolization, locks or stdio in the signal handler.
+// The resulting ELF virtual address accepts llvm-addr2line directly for
+// both PIE and fixed-address executables built with the same symbols.
+void WriteMainImagePc(uintptr_t pc) {
+  if (pc < main_code.begin || pc >= main_code.end)
+    return;
+  auto value = pc - main_code.bias;
+  char line[] = "Unhandled Linux fault: main ELF pc=0x0000000000000000\n";
+  for (size_t i = 0; i < 16; ++i) {
+    line[sizeof(line) - 3 - i] = "0123456789abcdef"[value & 15];
+    value >>= 4;
+  }
+  const auto ignored = write(STDERR_FILENO, line, sizeof(line) - 1);
+  (void)ignored;
+}
+}  // namespace
+#endif
 
 static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
                                      void* signal_context) {
@@ -421,11 +470,18 @@ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
   // No handler took it: a real crash. Returning would re-run the faulting
   // instruction forever (a silent hang at 100% CPU), so fall back to the
   // default action and let the fault terminate the process with a report.
+#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID
+  if (signal_number == SIGSEGV)
+    WriteMainImagePc(ex.pc());
+#endif
   signal(signal_number, SIG_DFL);
 }
 
 void ExceptionHandler::Install(Handler fn, void* data) {
   if (!signal_handlers_installed_) {
+#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID
+    dl_iterate_phdr(FindMainCode, nullptr);
+#endif
     struct sigaction signal_handler;
 
     std::memset(&signal_handler, 0, sizeof(signal_handler));
