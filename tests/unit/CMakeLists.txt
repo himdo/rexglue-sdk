@@ -5,6 +5,7 @@ add_executable(unit_tests
     graphics/texture_transfer_test.cpp
     memory/heap_allocation_test.cpp
     kernel/object_table_test.cpp
+    audio/stereo_boost_test.cpp
     audio/frame_pipe_test.cpp
     audio/xma_transfer_test.cpp
     core/cvar_test.cpp

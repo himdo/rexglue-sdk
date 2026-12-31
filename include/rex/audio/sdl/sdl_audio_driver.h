@@ -44,6 +44,7 @@ class SDLAudioDriver : public AudioDriver {
   bool sdl_initialized_ = false;
   std::unique_ptr<ClockedAudioSink> silent_sink_;
   uint8_t sdl_device_channels_ = 0;
+  int stereo_boost_percent_ = 100;
 
   // Owned by the device callback. Keep the last complete mix across updates.
   OutputMix output_mix_{};
