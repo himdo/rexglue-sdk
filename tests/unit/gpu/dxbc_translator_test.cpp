@@ -315,6 +315,26 @@ REX_TEST_CASE("The derivatives of a relatively addressed coordinate read its int
   }
 }
 
+REX_TEST_CASE("The integer scale of a texture fetch is not in a branch in DXBC", "[gpu]") {
+  using rex::gpu::dxbc::Opcode;
+  const rex::test::DXBCShaderStats stats =
+      TranslateFetch(rex::xenos::FetchOpDimension::k2D, false, false);
+  // The scale is the first shift left, after the signs are applied. A branch around it hung the GPU
+  // in alpha tested draws on an NVIDIA RTX 2070 SUPER.
+  const size_t shift = rex::test::FirstIndexOf(stats, {Opcode::kIShL});
+  REQUIRE(shift < stats.sequence.size());
+  size_t depth = 0;
+  for (size_t i = 0; i < shift; ++i) {
+    if (stats.sequence[i] == std::to_underlying(Opcode::kIf)) {
+      ++depth;
+    } else if (stats.sequence[i] == std::to_underlying(Opcode::kEndIf)) {
+      REQUIRE(depth != 0);
+      --depth;
+    }
+  }
+  CHECK(depth == 0);
+}
+
 REX_TEST_CASE("Only a 3D or stacked fetch normalizes the Z of register gradients in DXBC",
               "[gpu]") {
   using rex::gpu::dxbc::Opcode;
