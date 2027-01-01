@@ -551,7 +551,7 @@ u32 NetDll_WSAWaitForMultipleEvents_entry(u32 num_events, MappedU32 events, u32 
   kernel::X_STATUS result = 0;
   do {
     result = CurrentTitle().threads.GetObjectWaiter().WaitGuestObjects(
-        handles, wait_all, 6, 1, alertable, timeout != ~u32{0} ? &timeout_wait : nullptr);
+        handles, wait_all ? 0 : 1, 6, 1, alertable, timeout != ~u32{0} ? &timeout_wait : nullptr);
   } while (result == kernel::X_STATUS_ALERTED);
 
   if (kernel::XFAILED(result)) {

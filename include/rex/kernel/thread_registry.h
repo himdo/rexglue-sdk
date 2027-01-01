@@ -106,7 +106,7 @@ class IObjectWaiter {
    * the pending user APCs when an alertable wait ends with X_STATUS_USER_APC.
    *
    * @param handles The handles, pseudo handles are translated.
-   * @param wait_type 0 to wait for any object, 1 to wait for all of them.
+   * @param wait_type 1 to wait for any object, 0 to wait for all.
    * @param alertable Nonzero when a user APC ends the wait.
    * @param opt_timeout The timeout in 100 nanosecond ticks, null to wait forever.
    * @return The status of the wait, or X_STATUS_INVALID_PARAMETER when a handle names no object or

@@ -799,6 +799,25 @@ REX_TEST_CASE("waits: NetDll_WSAWaitForMultipleEvents waits its millisecond time
   });
 }
 
+REX_TEST_CASE("waits: NetDll_WSAWaitForMultipleEvents waits for any event or for all",
+              "[kernel][waits][net]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 first = c.XAM("NetDll_WSACreateEvent");
+    const u32 second = c.XAM("NetDll_WSACreateEvent");
+    const u32 events = c.Alloc(8);
+    c.Store32(events, first);
+    c.Store32(events + 4, second);
+    CHECK(c.XAM("NetDll_WSASetEvent", {second}) == 1);
+    CHECK(c.XAM("NetDll_WSAWaitForMultipleEvents", {2, events, 0, 0, 0}) == 1);
+    CHECK(c.XAM("NetDll_WSAWaitForMultipleEvents", {2, events, 1, 0, 0}) == kTimeout);
+    CHECK(c.XAM("NetDll_WSASetEvent", {first}) == 1);
+    CHECK(c.XAM("NetDll_WSAWaitForMultipleEvents", {2, events, 1, 0, 0}) == 0);
+    c.XAM("NetDll_WSACloseEvent", {first});
+    c.XAM("NetDll_WSACloseEvent", {second});
+  });
+}
+
 }  // namespace wait_tests
 
 namespace events_tests {
