@@ -1656,8 +1656,8 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
       dxbc::Src integer_scale_bits_packed(GetSystemConstantSrc(
           offsetof(SystemConstants, texture_integer_scale_bits) + sizeof(u32) * tfetch_index,
           dxbc::Src::kXXXX));
-      // Uniform early out: zero means leave the sample alone.
-      a_.OpIf(true, integer_scale_bits_packed);
+      // Zero bits give a scale of 1, leaving the sample alone. Not skipped with a branch: one here,
+      // even uniform and not taken, hung the GPU in alpha tested draws on an NVIDIA RTX 2070 SUPER.
       a_.OpUBFE(integer_scale_bits_dest, dxbc::Src::LU(5), dxbc::Src::LU(0, 5, 10, 15),
                 integer_scale_bits_packed);
       a_.OpAnd(integer_scale_dest, integer_scale_bits_src, dxbc::Src::LU(0xF));
@@ -1669,7 +1669,6 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
       a_.OpUToF(integer_scale_dest, integer_scale_src);
       a_.OpMul(dxbc::Dest::R(system_temp_result_, used_result_nonzero_components),
                dxbc::Src::R(system_temp_result_), integer_scale_src);
-      a_.OpEndIf();
       PopSystemTemp(2);
     }
     if (signs_temp != UINT32_MAX) {
