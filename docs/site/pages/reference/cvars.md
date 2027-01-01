@@ -404,6 +404,7 @@ Compatibility and debugging switches. Leave these at the default. Change one onl
 | `gpu.d3d12.rt_pipeline_prewarm` | `bool` | `false` | init only | Record the render targets and the internal pipelines that the render target cache creates, and create them at the next start instead of at the first use, where they cause a hitch. |
 | `gpu.d3d12.fit_render_target_height` | `bool` | `true` | init only | Give each host render target only the height that the title uses, and make it taller, keeping its contents, when more is needed. Saves video memory, most with resolution scaling. Only for the `rtv` path. |
 | `gpu.d3d12.skip_unused_stencil_bits` | `bool` | `true` |  | When a depth and stencil buffer is copied between host render targets on a GPU where a pixel shader can not write the stencil, draw only the stencil bits that the title may have set, instead of all eight. Only for the `rtv` path. |
+| `gpu.d3d12.resolve_direct_in_place` | `bool` | `true` | requires restart | With `gpu.xenos.resolve_direct_to_texture`, write resolves that convert the picture to the textures themselves where possible, instead of to a scratch texture that is then copied to them. |
 | `gpu.d3d12.tiled_shared_memory` | `bool` | `true` | requires restart | Use tiled shared memory. |
 | `gpu.d3d12.debug` | `bool` | `false` | init only | Enable the Direct3D 12 and DXGI debug layer. |
 | `gpu.d3d12.break_on_error` | `bool` | `false` |  | Break into the debugger on a Direct3D 12 validation error. |

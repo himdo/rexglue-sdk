@@ -1,13 +1,15 @@
 // Direct resolves of 2:10:10:10 float color and float24 depth to textures
 // (resolve_direct_hdr_depth): converts width x height pixels of a host render
-// target the way the path through EDRAM and memory does into a scratch texture,
-// which is then copied into the textures made of the resolve destination.
+// target the way the path through EDRAM and memory does, into the textures made
+// of the resolve destination, or into a scratch texture then copied to them.
 // - Color (2:10:10:10 float stored as float16 on the host): each sample
 //   quantized to 7e3 (and 2-bit alpha) as the EDRAM dump stores it, then read
 //   back as the resolve to 16_16_16_16_FLOAT does, and two samples averaged.
 // - Depth (float24 stored as float32 guest depth * 0.5 on the host): encoded as
 //   20e4 as the EDRAM dump stores it, then decoded as the k_24_8_FLOAT texture
 //   load does.
+// - 2:10:10:10 to 8888 (XE_8888, single sampled, Direct3D 12 only): the steps of
+//   the 10-bit (and 2-bit alpha) value rounded to those of 8 bits.
 // The same conversion as the GLSL shader of the Vulkan render target cache.
 //
 // Compile (from this directory):
@@ -17,13 +19,17 @@
 //       resolve_direct_convert.cs.hlsl
 //   and likewise with XE_MSAA=1 (resolve_direct_convert_hdr_msaa_cs), XE_DEPTH=1
 //   (resolve_direct_convert_depth_cs), and both (resolve_direct_convert_depth_msaa_cs),
-//   then clang-format the generated headers.
+//   then clang-format the generated headers. With XE_8888=1 and no MSAA:
+//   resolve_direct_convert_8888_cs.
 
 #ifndef XE_DEPTH
 #define XE_DEPTH 0
 #endif
 #ifndef XE_MSAA
 #define XE_MSAA 0
+#endif
+#ifndef XE_8888
+#define XE_8888 0
 #endif
 
 cbuffer XeDirectConvertConstants : register(b0) {
@@ -33,6 +39,11 @@ cbuffer XeDirectConvertConstants : register(b0) {
   // < 0: one sample.
   int xe_direct_convert_sample_1;
   uint xe_direct_convert_round_depth;
+  uint xe_direct_convert_padding;
+  uint2 xe_direct_convert_dest_offset;
+  // The first columns and rows, not covered because of the half-pixel offset with
+  // resolution scaling, are filled with the ones next to them.
+  uint2 xe_direct_convert_fill;
 };
 
 #if XE_MSAA
@@ -115,20 +126,31 @@ float XeDepthTo20e4AndBack(float host_depth) {
   return f24 != 0u ? asfloat(((exponent + 112u) << 23u) | (mantissa << 3u)) : 0.0f;
 }
 
+// 2:10:10:10 as the EDRAM dump stores it -> float as the resolve reads it -> 8888
+// as the resolve packs it.
+float4 Xe2101010To8888(float4 v) {
+  float4 color = floor(v * float4(1023.0f, 1023.0f, 1023.0f, 3.0f) + 0.5f) *
+                 float4(1.0f / 1023.0f, 1.0f / 1023.0f, 1.0f / 1023.0f, 1.0f / 3.0f);
+  return floor(saturate(color) * 255.0f + 0.5f) * (1.0f / 255.0f);
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 xe_thread_id : SV_DispatchThreadID) {
   [branch] if (any(xe_thread_id.xy >= xe_direct_convert_size)) {
     return;
   }
-  int2 p = xe_direct_convert_source_offset + int2(xe_thread_id.xy);
+  int2 p = xe_direct_convert_source_offset + int2(max(xe_thread_id.xy, xe_direct_convert_fill));
+  uint2 dest = xe_direct_convert_dest_offset + xe_thread_id.xy;
 #if XE_DEPTH
-  xe_direct_convert_dest[xe_thread_id.xy] =
+  xe_direct_convert_dest[dest] =
       XeDepthTo20e4AndBack(XeLoad(p, xe_direct_convert_sample_0).r);
+#elif XE_8888
+  xe_direct_convert_dest[dest] = Xe2101010To8888(XeLoad(p, xe_direct_convert_sample_0));
 #else
   float4 color = XeHdrSample(XeLoad(p, xe_direct_convert_sample_0));
   [branch] if (xe_direct_convert_sample_1 >= 0) {
     color = (color + XeHdrSample(XeLoad(p, xe_direct_convert_sample_1))) * 0.5f;
   }
-  xe_direct_convert_dest[xe_thread_id.xy] = color;
+  xe_direct_convert_dest[dest] = color;
 #endif
 }

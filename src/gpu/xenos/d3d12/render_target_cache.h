@@ -661,6 +661,15 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     }
   };
 
+  /** How a direct resolve converts the picture. */
+  enum class DirectConvertMode : u8 {
+    kHDR,   /**< 2:10:10:10 float to 16_16_16_16_FLOAT (resolve_direct_hdr_depth). */
+    kDepth, /**< float24 to 24_8_FLOAT (resolve_direct_hdr_depth). */
+    k8888,  /**< 2:10:10:10 to 8888, single sampled only. */
+
+    kCount,
+  };
+
   /**
    * Direct resolve: a copy of one host render target's rectangle straight into the host textures
    * that hold this data.
@@ -671,9 +680,10 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     u32 height;
     /** Not DXGI_FORMAT_UNKNOWN if the samples are averaged by a resolve. */
     DXGI_FORMAT resolve_format = DXGI_FORMAT_UNKNOWN;
-    /** Converted by a compute shader into a scratch texture, then copied. */
+    /** Converted by a compute shader, into the textures or into a scratch texture. */
     bool is_converted = false;
-    /** The scratch texture, once converted. */
+    DirectConvertMode convert_mode = DirectConvertMode::kHDR;
+    /** The scratch texture, once converted into it. Null if converted into the textures. */
     ID3D12Resource* converted = nullptr;
     /** Host samples to average, the second is < 0 for one sample. */
     i32 samples[2] = {0, -1};
@@ -690,14 +700,22 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
                             const DirectResolve& direct_resolve, D3D12TextureCache& texture_cache,
                             bool is_memory_written);
   /**
-   * resolve_direct_hdr_depth: a compute shader converts the render target the way the path through
-   * EDRAM and memory would (2:10:10:10 float samples quantized to 7e3 and averaged; depth encoded
-   * as 20e4 and decoded again) into a scratch texture, which the texture cache copies into the
-   * textures. Everything it needs is created on first use.
+   * A compute shader converts the render target the way the path through EDRAM and memory would
+   * (2:10:10:10 float samples quantized to 7e3 and averaged; depth encoded as 20e4 and decoded
+   * again; 2:10:10:10 rounded to 8888) into the textures, or, if it can't write those, into a
+   * scratch texture, which the texture cache copies to them. Everything it needs is created on
+   * first use.
    */
-  bool EnsureDirectConvert(bool is_depth, bool is_multisampled);
+  bool EnsureDirectConvert(DirectConvertMode mode, bool is_multisampled, bool needs_texture);
   /**
-   * Records the conversion.
+   * Records the conversion into a destination in the unordered access state, its barrier pushed.
+   *
+   * @return False if no descriptors could be obtained.
+   */
+  bool DispatchDirectConvert(const DirectResolve& direct_resolve,
+                             const D3D12TextureCache::DirectResolveDestination& destination);
+  /**
+   * Records the conversion into the scratch texture.
    *
    * @return The scratch texture (in the copy source state, its barrier pushed), or null if no
    *         descriptors could be obtained.
@@ -713,8 +731,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     bool failed = false;
   };
   Microsoft::WRL::ComPtr<ID3D12RootSignature> direct_convert_root_signature_;
-  /** For color [0] and depth [1] render targets. */
-  std::array<DirectConvert, 2> direct_convert_;
+  std::array<DirectConvert, static_cast<size_t>(DirectConvertMode::kCount)> direct_convert_;
 
   struct DirectResolvePushConstants {
     draw_state::ResolveCopyShaderConstants resolve;

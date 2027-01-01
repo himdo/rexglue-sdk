@@ -56,6 +56,7 @@ namespace shaders {
 #include "../shaders/bytecode/d3d12_5_1/resolve_clear_32bpp_scaled_cs.h"
 #include "../shaders/bytecode/d3d12_5_1/resolve_clear_64bpp_cs.h"
 #include "../shaders/bytecode/d3d12_5_1/resolve_clear_64bpp_scaled_cs.h"
+#include "../shaders/bytecode/d3d12_5_1/resolve_direct_convert_8888_cs.h"
 #include "../shaders/bytecode/d3d12_5_1/resolve_direct_convert_depth_cs.h"
 #include "../shaders/bytecode/d3d12_5_1/resolve_direct_convert_depth_msaa_cs.h"
 #include "../shaders/bytecode/d3d12_5_1/resolve_direct_convert_hdr_cs.h"
@@ -89,7 +90,14 @@ struct DirectConvertConstants {
   i32 sample_0;
   i32 sample_1;
   u32 round_depth;
+  u32 padding;
+  u32 dest_offset[2];
+  u32 fill[2];
 };
+
+/** What each DirectConvertMode writes. */
+constexpr DXGI_FORMAT kDirectConvertFormats[] = {DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                                 DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM};
 
 }  // namespace
 
@@ -1403,8 +1411,12 @@ std::optional<D3D12RenderTargetCache::DirectResolve> D3D12RenderTargetCache::Pre
   DirectResolve direct_resolve{};
   const xenos::ColorRenderTargetFormat color_format =
       xenos::GetStorageColorFormat(static_cast<xenos::ColorRenderTargetFormat>(edram_info.format));
-  if (!is_depth && (color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
-                    color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10)) {
+  if (!is_depth && color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10 &&
+      dest_format == xenos::TextureFormat::k_8_8_8_8 && msaa_samples == xenos::MSAASamples::k1X) {
+    direct_resolve.is_converted = true;
+    direct_resolve.convert_mode = DirectConvertMode::k8888;
+  } else if (!is_depth && (color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
+                           color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10)) {
     // Copies don't convert: only from render targets whose host format holds exactly the bits the
     // path through memory writes, to textures of the same host format.
     if (dest_format != (color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8
@@ -1427,7 +1439,7 @@ std::optional<D3D12RenderTargetCache::DirectResolve> D3D12RenderTargetCache::Pre
     }
   } else {
     // 2:10:10:10 float color and float24 depth (resolve_direct_hdr_depth): converted by a compute
-    // shader into a scratch texture, then copied.
+    // shader.
     const bool is_convertible =
         is_depth ? static_cast<xenos::DepthRenderTargetFormat>(edram_info.format) ==
                            xenos::DepthRenderTargetFormat::kD24FS8 &&
@@ -1439,6 +1451,7 @@ std::optional<D3D12RenderTargetCache::DirectResolve> D3D12RenderTargetCache::Pre
       return std::nullopt;
     }
     direct_resolve.is_converted = true;
+    direct_resolve.convert_mode = is_depth ? DirectConvertMode::kDepth : DirectConvertMode::kHDR;
     // The samples: one, or (color only) the average of both of 2x.
     if (msaa_samples == xenos::MSAASamples::k2X) {
       const auto get_host_sample = [this](u32 guest_sample) {
@@ -1474,21 +1487,32 @@ std::optional<D3D12RenderTargetCache::DirectResolve> D3D12RenderTargetCache::Pre
   direct_resolve.width = static_cast<u32>(resolve_info.coordinate_info.width_div_8)
                          << xenos::kResolveAlignmentPixelsLog2;
   direct_resolve.height = resolve_info.height_div_8 << xenos::kResolveAlignmentPixelsLog2;
-  if (direct_resolve.is_converted && (direct_resolve.width > kDirectConvertTextureSize ||
-                                      direct_resolve.height > kDirectConvertTextureSize)) {
-    return std::nullopt;
-  }
   if (!texture_cache.PrepareDirectResolve(resolve_info, direct_resolve.width,
                                           direct_resolve.height)) {
     return std::nullopt;
   }
   if (direct_resolve.is_converted) {
-    // Here, not when copying: it may fail, and then the resolve must go through memory.
-    if (EnsureDirectConvert(is_depth, msaa_samples != xenos::MSAASamples::k1X)) {
-      direct_resolve.converted = RunDirectConvert(direct_resolve);
-    }
-    if (!direct_resolve.converted) {
+    // Here, not when copying: it may fail, and then the resolve must go through memory, which makes
+    // the textures load again.
+    const bool is_in_place = texture_cache.CanWriteDirectResolveTargets();
+    if ((!is_in_place && (direct_resolve.width > kDirectConvertTextureSize ||
+                          direct_resolve.height > kDirectConvertTextureSize)) ||
+        !EnsureDirectConvert(direct_resolve.convert_mode, msaa_samples != xenos::MSAASamples::k1X,
+                             !is_in_place)) {
       return std::nullopt;
+    }
+    if (is_in_place) {
+      if (!texture_cache.WriteDirectResolveTargets(
+              resolve_info, [&](const D3D12TextureCache::DirectResolveDestination& destination) {
+                return DispatchDirectConvert(direct_resolve, destination);
+              })) {
+        return std::nullopt;
+      }
+    } else {
+      direct_resolve.converted = RunDirectConvert(direct_resolve);
+      if (!direct_resolve.converted) {
+        return std::nullopt;
+      }
     }
   }
   return direct_resolve;
@@ -1498,6 +1522,10 @@ void D3D12RenderTargetCache::PerformDirectResolve(const draw_state::ResolveReque
                                                   const DirectResolve& direct_resolve,
                                                   D3D12TextureCache& texture_cache,
                                                   bool is_memory_written) {
+  if (direct_resolve.is_converted && !direct_resolve.converted) {
+    texture_cache.FinishDirectResolve(resolve_info, is_memory_written);
+    return;
+  }
   if (direct_resolve.is_converted) {
     texture_cache.CommitDirectResolve(resolve_info, direct_resolve.converted, DXGI_FORMAT_UNKNOWN,
                                       0, 0, is_memory_written);
@@ -1514,10 +1542,11 @@ void D3D12RenderTargetCache::PerformDirectResolve(const draw_state::ResolveReque
                                     direct_resolve.source.y, is_memory_written);
 }
 
-bool D3D12RenderTargetCache::EnsureDirectConvert(bool is_depth, bool is_multisampled) {
-  DirectConvert& convert = direct_convert_[is_depth];
+bool D3D12RenderTargetCache::EnsureDirectConvert(DirectConvertMode mode, bool is_multisampled,
+                                                 bool needs_texture) {
+  DirectConvert& convert = direct_convert_[static_cast<size_t>(mode)];
   Microsoft::WRL::ComPtr<ID3D12PipelineState>& pipeline = convert.pipelines[is_multisampled];
-  if (pipeline) {
+  if (pipeline && (convert.texture || !needs_texture)) {
     return true;
   }
   if (convert.failed) {
@@ -1565,7 +1594,7 @@ bool D3D12RenderTargetCache::EnsureDirectConvert(bool is_depth, bool is_multisam
     }
   }
 
-  if (!convert.texture) {
+  if (needs_texture && !convert.texture) {
     D3D12_RESOURCE_DESC resource_desc;
     resource_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     resource_desc.Alignment = 0;
@@ -1573,7 +1602,7 @@ bool D3D12RenderTargetCache::EnsureDirectConvert(bool is_depth, bool is_multisam
     resource_desc.Height = kDirectConvertTextureSize * GetDrawResolutionScaleY();
     resource_desc.DepthOrArraySize = 1;
     resource_desc.MipLevels = 1;
-    resource_desc.Format = is_depth ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    resource_desc.Format = kDirectConvertFormats[static_cast<size_t>(mode)];
     resource_desc.SampleDesc.Count = 1;
     resource_desc.SampleDesc.Quality = 0;
     resource_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -1583,20 +1612,27 @@ bool D3D12RenderTargetCache::EnsureDirectConvert(bool is_depth, bool is_multisam
             &resource_desc, convert.state, nullptr, IID_PPV_ARGS(&convert.texture)))) {
       REXGPU_FAIL(false, "Failed to create the direct resolve conversion texture");
     }
-    convert.texture->SetName(is_depth ? L"Direct Resolve Convert Depth"
-                                      : L"Direct Resolve Convert HDR");
+    convert.texture->SetName(mode == DirectConvertMode::kDepth  ? L"Direct Resolve Convert Depth"
+                             : mode == DirectConvertMode::k8888 ? L"Direct Resolve Convert 8888"
+                                                                : L"Direct Resolve Convert HDR");
+  }
+  if (pipeline) {
+    convert.failed = false;
+    return true;
   }
 
   struct {
     const void* code;
     size_t size;
-  } const shaders[2][2] = {
+  } const shaders[static_cast<size_t>(DirectConvertMode::kCount)][2] = {
       {{shaders::kResolveDirectConvertHDRCS, sizeof(shaders::kResolveDirectConvertHDRCS)},
        {shaders::kResolveDirectConvertHDRMSAACS, sizeof(shaders::kResolveDirectConvertHDRMSAACS)}},
       {{shaders::kResolveDirectConvertDepthCS, sizeof(shaders::kResolveDirectConvertDepthCS)},
        {shaders::kResolveDirectConvertDepthMSAACS,
-        sizeof(shaders::kResolveDirectConvertDepthMSAACS)}}};
-  const auto& shader = shaders[is_depth][is_multisampled];
+        sizeof(shaders::kResolveDirectConvertDepthMSAACS)}},
+      {{shaders::kResolveDirectConvert8888CS, sizeof(shaders::kResolveDirectConvert8888CS)}, {}}};
+  const auto& shader = shaders[static_cast<size_t>(mode)][is_multisampled];
+  REX_ASSERT(shader.code != nullptr);
   pipeline.Attach(gpu::d3d12::objects::CreateComputePipeline(device, shader.code, shader.size,
                                                              direct_convert_root_signature_.Get()));
   if (!pipeline) {
@@ -1606,28 +1642,31 @@ bool D3D12RenderTargetCache::EnsureDirectConvert(bool is_depth, bool is_multisam
   return true;
 }
 
-ID3D12Resource* D3D12RenderTargetCache::RunDirectConvert(const DirectResolve& direct_resolve) {
+bool D3D12RenderTargetCache::DispatchDirectConvert(
+    const DirectResolve& direct_resolve,
+    const D3D12TextureCache::DirectResolveDestination& destination) {
   auto& render_target = *static_cast<D3D12RenderTarget*>(direct_resolve.source.render_target);
-  const RenderTargetKey key = render_target.GetKey();
-  DirectConvert& convert = direct_convert_[key.is_depth];
   // Source SRV and destination UAV.
   gpu::d3d12::objects::DescriptorCPUGPUHandlePair descriptors[2];
   if (!command_processor_.RequestOneUseSingleViewDescriptors(2, descriptors)) {
-    return nullptr;
+    return false;
   }
   ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
   device->CopyDescriptorsSimple(1, descriptors[0].first,
                                 render_target.GetDescriptorSRV().GetHandle(),
                                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-  device->CreateUnorderedAccessView(convert.texture.Get(), nullptr, nullptr, descriptors[1].first);
+  const auto mode = static_cast<size_t>(direct_resolve.convert_mode);
+  D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc;
+  uav_desc.Format = kDirectConvertFormats[mode];
+  uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+  uav_desc.Texture2D.MipSlice = destination.level;
+  uav_desc.Texture2D.PlaneSlice = 0;
+  device->CreateUnorderedAccessView(destination.resource, nullptr, &uav_desc, descriptors[1].first);
 
   command_processor_.PushTransitionBarrier(
       render_target.GetResource(),
       render_target.SetResourceState(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  // The previous contents aren't needed, but a copy from them may still be reading.
-  command_processor_.PushTransitionBarrier(convert.texture.Get(), convert.state,
-                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
   command_list.D3DSetComputeRootSignature(direct_convert_root_signature_.Get());
   const u32 scale_x = GetDrawResolutionScaleX();
@@ -1635,18 +1674,37 @@ ID3D12Resource* D3D12RenderTargetCache::RunDirectConvert(const DirectResolve& di
   const DirectConvertConstants constants = {
       {static_cast<i32>(direct_resolve.source.x * scale_x),
        static_cast<i32>(direct_resolve.source.y * scale_y)},
-      {direct_resolve.width * scale_x, direct_resolve.height * scale_y},
+      {destination.width * scale_x, destination.height * scale_y},
       direct_resolve.samples[0],
       direct_resolve.samples[1],
       // As the EDRAM dump stores float24 depth.
-      static_cast<u32>(!depth_float24_convert_in_pixel_shader_ && depth_float24_round_)};
+      static_cast<u32>(!depth_float24_convert_in_pixel_shader_ && depth_float24_round_),
+      0,
+      {destination.x * scale_x, destination.y * scale_y},
+      {destination.fill_x, destination.fill_y}};
   command_list.D3DSetComputeRoot32BitConstants(0, sizeof(constants) / sizeof(u32), &constants, 0);
   command_list.D3DSetComputeRootDescriptorTable(1, descriptors[0].second);
   command_list.D3DSetComputeRootDescriptorTable(2, descriptors[1].second);
   command_processor_.SetExternalPipeline(
-      convert.pipelines[key.msaa_samples != xenos::MSAASamples::k1X].Get());
+      direct_convert_[mode]
+          .pipelines[render_target.GetKey().msaa_samples != xenos::MSAASamples::k1X]
+          .Get());
   command_processor_.SubmitBarriers();
   command_list.D3DDispatch((constants.size[0] + 7) / 8, (constants.size[1] + 7) / 8, 1);
+  return true;
+}
+
+ID3D12Resource* D3D12RenderTargetCache::RunDirectConvert(const DirectResolve& direct_resolve) {
+  DirectConvert& convert = direct_convert_[static_cast<size_t>(direct_resolve.convert_mode)];
+  // The previous contents aren't needed, but a copy from them may still be reading.
+  command_processor_.PushTransitionBarrier(convert.texture.Get(), convert.state,
+                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  convert.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  // The copy to the textures does the fill.
+  if (!DispatchDirectConvert(direct_resolve, {convert.texture.Get(), 0, 0, 0, direct_resolve.width,
+                                              direct_resolve.height, 0, 0})) {
+    return nullptr;
+  }
   command_processor_.PushTransitionBarrier(convert.texture.Get(),
                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                            D3D12_RESOURCE_STATE_COPY_SOURCE);

@@ -1359,6 +1359,33 @@ void D3D12TextureCache::CommitDirectResolve(const draw_state::ResolveRequest& re
   FinishDirectResolve(resolve_info, is_memory_written);
 }
 
+bool D3D12TextureCache::CanWriteDirectResolveTargets() const {
+  return std::ranges::all_of(GetDirectResolveTargets(), [](const DirectResolveTarget& target) {
+    return static_cast<const D3D12Texture*>(target.texture)->HasUnorderedAccess();
+  });
+}
+
+bool D3D12TextureCache::WriteDirectResolveTargets(
+    const draw_state::ResolveRequest& resolve_info,
+    const std::function<bool(const DirectResolveDestination&)>& write) {
+  const auto [fill_x, fill_y] = GetDirectResolveFill(resolve_info);
+  for (const DirectResolveTarget& target : GetDirectResolveTargets()) {
+    auto& texture = static_cast<D3D12Texture&>(*target.texture);
+    texture.MarkAsUsed();
+    if (!command_processor_.PushTransitionBarrier(
+            texture.GetResource(), texture.SetResourceState(D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) {
+      // Written by the previous direct resolve.
+      command_processor_.PushUAVBarrier(texture.GetResource());
+    }
+    if (!write({texture.GetResource(), target.level, target.x, target.y, target.width,
+                target.height, fill_x, fill_y})) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool D3D12TextureCache::IsDirectResolveFormat(xenos::TextureFormat format) const {
   if (!GetXenosSettings().resolve_direct_to_texture.Get()) {
     return false;
@@ -1432,6 +1459,7 @@ D3D12TextureCache::D3D12Texture::D3D12Texture(D3D12TextureCache& texture_cache,
   ID3D12Device* device = texture_cache.command_processor_.GetD3D12Provider().GetDevice();
   D3D12_RESOURCE_DESC resource_desc = resource_->GetDesc();
   SetHostMemoryUsage(device->GetResourceAllocationInfo(0, 1, &resource_desc).SizeInBytes);
+  has_unordered_access_ = (resource_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
 }
 
 D3D12TextureCache::D3D12Texture::~D3D12Texture() {
@@ -1559,6 +1587,14 @@ std::unique_ptr<D3D12TextureCache::D3D12Texture> D3D12TextureCache::CreateTextur
   desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
   // Untiling goes through a buffer rather than unordered access, as copying is infrequent.
   desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+  // Except for the destinations of direct resolves that convert the picture. 8888 only if known to
+  // be one, as most other textures are 8888 too.
+  if (command_processor_.GetD3D12Settings().resolve_direct_in_place.Get() &&
+      IsDirectResolveFormat(key.format) && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+      (desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || desc.Format == DXGI_FORMAT_R32_FLOAT ||
+       (desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS && key.scaled_resolve))) {
+    desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  }
   const gpu::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
   ID3D12Device* device = provider.GetDevice();
   D3D12_RESOURCE_STATES resource_state = D3D12_RESOURCE_STATE_COPY_DEST;
