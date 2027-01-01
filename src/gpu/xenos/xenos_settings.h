@@ -125,11 +125,12 @@ class XenosSettings : public SettingOwner {
               "pixels would arrive scrambled, so a game can only be reusing the memory, not the "
               "picture. Each render target then keeps its own previous contents instead. Copies "
               "to and from 4x multisampled views, which Direct3D 9 uses for clearing, are kept");
-  REX_SETTING(bool, edram_forward_4x_clears, false,
-              "Apply Direct3D 9 clears, which Fable II draws through a 4x multisampled view of "
-              "the surface's EDRAM memory, straight to the host render target that holds that "
-              "memory, instead of drawing them to a render target for the view and copying the "
-              "result back (about 75 copies per frame). Not used with resolution scaling");
+  REX_SETTING(
+      bool, edram_forward_4x_clears, false,
+      "Apply Direct3D 9 clears, which Fable II draws through a 4x multisampled view of "
+      "the surface's EDRAM memory, straight to the host render target that holds that "
+      "memory, instead of drawing them to a render target for the view and copying the "
+      "result back (about 75 copies per frame). On Vulkan, not used with resolution scaling");
   REX_SETTING(bool, edram_merge_tiles, false,
               "When the game renders the frame in two tiles (the same draws twice, the second "
               "time with a window offset, because the frame doesn't fit EDRAM), rasterize the "
@@ -275,7 +276,7 @@ class XenosSettings : public SettingOwner {
               "textures that hold the resolved picture, instead of reloading those textures from "
               "guest memory: 0 = off, 1 = single-sampled render targets only, 2 = also averaged "
               "multisampled 8888 ones (may differ from the normal path by one rounding step). "
-              "Not used with resolution scaling",
+              "On Vulkan, not used with resolution scaling",
               Range{0, 2}, kRequiresRestart);
   REX_SETTING(bool, resolve_direct_mip_chains, false,
               "With resolve_direct_to_texture, also write resolves directly into the mip levels "

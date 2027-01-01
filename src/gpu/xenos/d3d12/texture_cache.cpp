@@ -1279,6 +1279,16 @@ void D3D12TextureCache::CreateCurrentScaledResolveRangeUintPow2UAV(
           element_size_bytes_pow2);
 }
 
+std::pair<u32, u32> D3D12TextureCache::GetDirectResolveFill(
+    const draw_state::ResolveRequest& resolve_info) const {
+  const draw_state::ResolveEDRAMLayout edram_info =
+      resolve_info.IsCopyingDepth() ? resolve_info.depth_edram_info : resolve_info.color_edram_info;
+  if (!edram_info.fill_half_pixel_offset) {
+    return {0, 0};
+  }
+  return {GetDrawResolutionScaleX() >> 1, GetDrawResolutionScaleY() >> 1};
+}
+
 void D3D12TextureCache::CommitDirectResolve(const draw_state::ResolveRequest& resolve_info,
                                             ID3D12Resource* source, DXGI_FORMAT resolve_format,
                                             u32 source_x, u32 source_y, bool is_memory_written) {
@@ -1293,18 +1303,28 @@ void D3D12TextureCache::CommitDirectResolve(const draw_state::ResolveRequest& re
   }
   command_processor_.SubmitBarriers();
   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
+  const u32 scale_x = GetDrawResolutionScaleX();
+  const u32 scale_y = GetDrawResolutionScaleY();
+  const auto [fill_x, fill_y] = GetDirectResolveFill(resolve_info);
   for (const DirectResolveTarget& target : GetDirectResolveTargets()) {
     ID3D12Resource* dest = static_cast<D3D12Texture*>(target.texture)->GetResource();
-    if (resolve) {
-      D3D12_RECT source_rect;
-      source_rect.left = static_cast<LONG>(source_x);
-      source_rect.top = static_cast<LONG>(source_y);
-      source_rect.right = static_cast<LONG>(source_x + target.width);
-      source_rect.bottom = static_cast<LONG>(source_y + target.height);
-      command_list.D3DResolveSubresourceRegion(dest, target.level, target.x, target.y, source, 0,
-                                               source_rect, resolve_format,
-                                               D3D12_RESOLVE_MODE_AVERAGE);
-    } else {
+    // In host pixels, relative to the rectangle.
+    const auto copy = [&](u32 to_x, u32 to_y, u32 from_x, u32 from_y, u32 width, u32 height) {
+      const u32 dest_x = target.x * scale_x + to_x;
+      const u32 dest_y = target.y * scale_y + to_y;
+      const u32 left = source_x * scale_x + from_x;
+      const u32 top = source_y * scale_y + from_y;
+      if (resolve) {
+        D3D12_RECT source_rect;
+        source_rect.left = static_cast<LONG>(left);
+        source_rect.top = static_cast<LONG>(top);
+        source_rect.right = static_cast<LONG>(left + width);
+        source_rect.bottom = static_cast<LONG>(top + height);
+        command_list.D3DResolveSubresourceRegion(dest, target.level, dest_x, dest_y, source, 0,
+                                                 source_rect, resolve_format,
+                                                 D3D12_RESOLVE_MODE_AVERAGE);
+        return;
+      }
       D3D12_TEXTURE_COPY_LOCATION location_dest;
       location_dest.pResource = dest;
       location_dest.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -1314,14 +1334,26 @@ void D3D12TextureCache::CommitDirectResolve(const draw_state::ResolveRequest& re
       location_source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
       location_source.SubresourceIndex = 0;
       D3D12_BOX source_box;
-      source_box.left = source_x;
-      source_box.top = source_y;
+      source_box.left = left;
+      source_box.top = top;
       source_box.front = 0;
-      source_box.right = source_x + target.width;
-      source_box.bottom = source_y + target.height;
+      source_box.right = left + width;
+      source_box.bottom = top + height;
       source_box.back = 1;
-      command_list.D3DCopyTextureRegion(&location_dest, target.x, target.y, 0, &location_source,
+      command_list.D3DCopyTextureRegion(&location_dest, dest_x, dest_y, 0, &location_source,
                                         &source_box);
+    };
+    const u32 inner_width = target.width * scale_x - fill_x;
+    const u32 inner_height = target.height * scale_y - fill_y;
+    copy(fill_x, fill_y, fill_x, fill_y, inner_width, inner_height);
+    for (u32 x = 0; x < fill_x; ++x) {
+      copy(x, fill_y, fill_x, fill_y, 1, inner_height);
+    }
+    for (u32 y = 0; y < fill_y; ++y) {
+      copy(fill_x, y, fill_x, fill_y, inner_width, 1);
+      for (u32 x = 0; x < fill_x; ++x) {
+        copy(x, y, fill_x, fill_y, 1, 1);
+      }
     }
   }
   FinishDirectResolve(resolve_info, is_memory_written);

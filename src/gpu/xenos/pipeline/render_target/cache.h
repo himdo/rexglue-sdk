@@ -599,7 +599,7 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
    * Finds the render target to copy a resolve from without going through EDRAM. One render target
    * must own the whole source area, with the layout and the format the resolve assumes.
    *
-   * @return The source, or nullopt when there is none or the resolution is scaled.
+   * @return The source, in guest pixels, or nullopt when there is none.
    */
   std::optional<ResolveSource> FindResolveSource(
       const draw_state::ResolveRequest& resolve_info) const;

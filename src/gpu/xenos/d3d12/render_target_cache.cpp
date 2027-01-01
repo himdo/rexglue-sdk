@@ -1456,8 +1456,8 @@ bool D3D12RenderTargetCache::EnsureDirectConvert(bool is_depth, bool is_multisam
     D3D12_RESOURCE_DESC resource_desc;
     resource_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     resource_desc.Alignment = 0;
-    resource_desc.Width = kDirectConvertTextureSize;
-    resource_desc.Height = kDirectConvertTextureSize;
+    resource_desc.Width = u64{kDirectConvertTextureSize} * GetDrawResolutionScaleX();
+    resource_desc.Height = kDirectConvertTextureSize * GetDrawResolutionScaleY();
     resource_desc.DepthOrArraySize = 1;
     resource_desc.MipLevels = 1;
     resource_desc.Format = is_depth ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -1517,9 +1517,12 @@ ID3D12Resource* D3D12RenderTargetCache::RunDirectConvert(const DirectResolve& di
                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
   command_list.D3DSetComputeRootSignature(direct_convert_root_signature_.Get());
+  const u32 scale_x = GetDrawResolutionScaleX();
+  const u32 scale_y = GetDrawResolutionScaleY();
   const DirectConvertConstants constants = {
-      {static_cast<i32>(direct_resolve.source.x), static_cast<i32>(direct_resolve.source.y)},
-      {direct_resolve.width, direct_resolve.height},
+      {static_cast<i32>(direct_resolve.source.x * scale_x),
+       static_cast<i32>(direct_resolve.source.y * scale_y)},
+      {direct_resolve.width * scale_x, direct_resolve.height * scale_y},
       direct_resolve.samples[0],
       direct_resolve.samples[1],
       // As the EDRAM dump stores float24 depth.
@@ -1530,7 +1533,7 @@ ID3D12Resource* D3D12RenderTargetCache::RunDirectConvert(const DirectResolve& di
   command_processor_.SetExternalPipeline(
       convert.pipelines[key.msaa_samples != xenos::MSAASamples::k1X].Get());
   command_processor_.SubmitBarriers();
-  command_list.D3DDispatch((direct_resolve.width + 7) / 8, (direct_resolve.height + 7) / 8, 1);
+  command_list.D3DDispatch((constants.size[0] + 7) / 8, (constants.size[1] + 7) / 8, 1);
   command_processor_.PushTransitionBarrier(convert.texture.Get(),
                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                            D3D12_RESOURCE_STATE_COPY_SOURCE);

@@ -391,9 +391,9 @@ void TextureCache::GetDirectResolveLevels(const Texture& texture,
                                           std::vector<std::pair<u32, u32>>& levels_out) const {
   levels_out.clear();
   const TextureKey& key = texture.GetKey();
-  if (IsDrawResolutionScaled() || key.dimension != xenos::DataDimension::k2DOrStacked ||
-      key.depth_or_array_size_minus_1 || key.signed_separate || key.scaled_resolve || !key.tiled ||
-      !IsDirectResolveFormat(key.format)) {
+  if ((key.scaled_resolve != 0) != IsDrawResolutionScaled() ||
+      key.dimension != xenos::DataDimension::k2DOrStacked || key.depth_or_array_size_minus_1 ||
+      key.signed_separate || !key.tiled || !IsDirectResolveFormat(key.format)) {
     return;
   }
   const xenos::GuestTextureLayout& layout = texture.GetGuestLayout();
@@ -440,7 +440,7 @@ void TextureCache::RemoveDirectResolveCandidate(const Texture& texture) {
 bool TextureCache::PrepareDirectResolve(const draw_state::ResolveRequest& resolve_info, u32 width,
                                         u32 height) {
   direct_resolve_targets_.clear();
-  if (IsDrawResolutionScaled() || !width || !height) {
+  if (!width || !height) {
     return false;
   }
   const xenos::reg::RB_COPY_DEST_INFO dest_info = resolve_info.copy_dest_info;
@@ -558,6 +558,12 @@ void TextureCache::FinishDirectResolve(const draw_state::ResolveRequest& resolve
                                        bool is_memory_written) {
   SharedMemory& shared_memory = GetSharedMemory();
   if (!is_memory_written) {
+    if (IsDrawResolutionScaled()) {
+      // Writing the memory is also what marks it as holding a scaled picture. Without that, the
+      // textures would be looked up as unscaled ones.
+      MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
+                          resolve_info.copy_dest_extent_length);
+    }
     shared_memory.InvalidateWatchesInRange(resolve_info.copy_dest_extent_start,
                                            resolve_info.copy_dest_extent_length);
   }

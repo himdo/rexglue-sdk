@@ -1081,7 +1081,8 @@ void VulkanRenderTargetCache::EndSubmission() {
 
 std::optional<VulkanRenderTargetCache::DirectResolve> VulkanRenderTargetCache::PrepareDirectResolve(
     const draw_state::ResolveRequest& resolve_info, VulkanTextureCache& texture_cache) {
-  if (!resolve_direct_to_texture_ || !resolve_info.copy_dest_extent_length ||
+  if (!resolve_direct_to_texture_ || IsDrawResolutionScaled() ||
+      !resolve_info.copy_dest_extent_length ||
       (resolve_info.copy_dest_info.copy_dest_swap &&
        !command_processor_.GetVulkanDevice()->GetProperties().imageViewFormatSwizzle)) {
     return std::nullopt;
@@ -1738,6 +1739,9 @@ TileMerge::Draw VulkanRenderTargetCache::GetTileMergeDrawAction(u64 bin_select, 
 
 bool VulkanRenderTargetCache::TryForwardClearThrough4xView(
     const fable2::ClearThrough4xView& clear) {
+  if (IsDrawResolutionScaled()) {
+    return false;
+  }
   const Transfer::Rectangle view_rectangle = {clear.left, clear.top, clear.right - clear.left,
                                               clear.bottom - clear.top};
   // The render targets holding the memory under the views.

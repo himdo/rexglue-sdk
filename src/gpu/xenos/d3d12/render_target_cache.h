@@ -661,6 +661,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
    */
   ID3D12Resource* RunDirectConvert(const DirectResolve& direct_resolve);
 
+  /** In guest pixels. */
   static constexpr u32 kDirectConvertTextureSize = 1280;
   struct DirectConvert {
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipelines[2]; /**< Single sampled, multisampled. */

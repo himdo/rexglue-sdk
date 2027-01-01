@@ -222,7 +222,7 @@ class D3D12TextureCache final : public TextureCache {
    * Copies the rectangle at source_x, source_y of the source to the textures that
    * PrepareDirectResolve selected and makes them up to date. The source must be in the copy source
    * state, or, if resolve_format is not DXGI_FORMAT_UNKNOWN, in the resolve source state, its
-   * barrier pushed.
+   * barrier pushed. The coordinates are in guest pixels, and scaled here.
    *
    * @param resolve_format The format to average the samples of a multisampled source in, or
    *                       DXGI_FORMAT_UNKNOWN for a copy.
@@ -251,6 +251,14 @@ class D3D12TextureCache final : public TextureCache {
   bool IsDirectResolveFormat(xenos::TextureFormat format) const override;
 
  private:
+  /**
+   * With resolution scaling, the path through memory fills the first host pixels of a resolve, not
+   * covered because of the half-pixel offset, with the ones next to them.
+   *
+   * @return How many columns and rows, in host pixels.
+   */
+  std::pair<u32, u32> GetDirectResolveFill(const draw_state::ResolveRequest& resolve_info) const;
+
   struct HostFormat {
     /** Typeless when the signedness or number representation differs. */
     DXGI_FORMAT dxgi_format_resource;
