@@ -537,21 +537,34 @@ bool TextureCache::PrepareDirectResolve(const draw_state::ResolveRequest& resolv
   return !direct_resolve_targets_.empty();
 }
 
-bool TextureCache::AreDirectResolveTargetsOnlyDependents(
+TextureCache::DirectResolveDependents TextureCache::GetOtherDirectResolveDependents(
     const draw_state::ResolveRequest& resolve_info) {
   // Anything else holding data loaded from this memory needs the memory
   // written (which makes it reload).
-  bool only_dependents =
-      GetTexturesWatchingRange(resolve_info.copy_dest_extent_start,
-                               resolve_info.copy_dest_extent_length, direct_resolve_watchers_);
-  for (const std::pair<Texture*, bool>& watcher : direct_resolve_watchers_) {
-    bool is_target = false;
-    for (const DirectResolveTarget& target : direct_resolve_targets_) {
-      is_target |= target.texture == watcher.first;
-    }
-    only_dependents &= is_target;
+  if (!GetTexturesWatchingRange(resolve_info.copy_dest_extent_start,
+                                resolve_info.copy_dest_extent_length, direct_resolve_watchers_)) {
+    return DirectResolveDependents::kRelated;
   }
-  return only_dependents;
+  const u32 dest_page = (resolve_info.copy_dest_base & 0x1FFFFFFF) >> 12;
+  const auto dest_format =
+      static_cast<xenos::TextureFormat>(resolve_info.copy_dest_info.copy_dest_format);
+  auto dependents = DirectResolveDependents::kNone;
+  for (const auto& [texture, is_mip] : direct_resolve_watchers_) {
+    const auto is_texture = [watcher = texture](const DirectResolveTarget& target) {
+      return target.texture == watcher;
+    };
+    if (std::ranges::any_of(direct_resolve_targets_, is_texture)) {
+      continue;
+    }
+    const TextureKey& key = texture->GetKey();
+    if (is_mip || key.base_page == dest_page ||
+        (key.format == dest_format &&
+         key.pitch == resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32)) {
+      return DirectResolveDependents::kRelated;
+    }
+    dependents = DirectResolveDependents::kUnrelated;
+  }
+  return dependents;
 }
 
 void TextureCache::FinishDirectResolve(const draw_state::ResolveRequest& resolve_info,

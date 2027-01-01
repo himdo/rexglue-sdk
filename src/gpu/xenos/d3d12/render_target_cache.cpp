@@ -1750,10 +1750,17 @@ bool D3D12RenderTargetCache::Resolve(IPhysicalMemory& memory, D3D12SharedMemory&
   const std::optional<DirectResolve> direct_resolve =
       PrepareDirectResolve(resolve_info, texture_cache);
   const i32 skip_memory = command_processor_.GetXenosSettings().resolve_direct_skip_memory.Get();
-  const bool write_memory =
-      resolve_info.copy_dest_extent_length &&
-      (!direct_resolve || memory_copy_required || !skip_memory ||
-       (skip_memory == 1 && !texture_cache.AreDirectResolveTargetsOnlyDependents(resolve_info)));
+  const auto needs_memory = [&] {
+    using Dependents = TextureCache::DirectResolveDependents;
+    if (!skip_memory || skip_memory == 2) {
+      return !skip_memory;
+    }
+    const Dependents dependents = texture_cache.GetOtherDirectResolveDependents(resolve_info);
+    return dependents == Dependents::kRelated ||
+           (dependents == Dependents::kUnrelated && skip_memory != 3);
+  };
+  const bool write_memory = resolve_info.copy_dest_extent_length &&
+                            (!direct_resolve || memory_copy_required || needs_memory());
 
   bool copied = false;
   if (write_memory) {

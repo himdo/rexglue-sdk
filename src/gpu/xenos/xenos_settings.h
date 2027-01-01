@@ -282,12 +282,15 @@ class XenosSettings : public SettingOwner {
               "With resolve_direct_to_texture, also write resolves directly into the mip levels "
               "of textures that have several (Fable II renders a 256x256 texture with three "
               "smaller levels for each character in view, every frame)");
-  REX_SETTING(i32, resolve_direct_skip_memory, 0,
-              "With resolve_direct_to_texture, whether a resolve written directly to textures is "
-              "still copied to guest memory: 0 = always, 1 = not when no other texture currently "
-              "holds data from that memory, 2 = never (other textures made from that memory in "
-              "another format become outdated, and would reload what the memory held before)",
-              Range{0, 2});
+  REX_SETTING(
+      i32, resolve_direct_skip_memory, 0,
+      "With resolve_direct_to_texture, whether a resolve written directly to textures is "
+      "still copied to guest memory: 0 = always, 1 = not when no other texture currently "
+      "holds data from that memory, 2 = never (other textures made from that memory in "
+      "another format become outdated, and would reload what the memory held before), 3 = like "
+      "1, but also not when those other textures start at another address and have another "
+      "format or pitch, left from an earlier use of the memory (on Vulkan, the same as 1)",
+      Range{0, 3});
   REX_SETTING(bool, resolve_direct_hdr_depth, false,
               "With resolve_direct_to_texture, also resolve 2:10:10:10 float color (Fable II's "
               "HDR scene, both tiles) and float24 depth straight into the textures made of the "

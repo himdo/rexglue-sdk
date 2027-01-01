@@ -1468,7 +1468,7 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
   const bool write_memory =
       resolve_info.copy_dest_extent_length &&
       (!direct_resolve || memory_copy_required || !skip_memory ||
-       (skip_memory == 1 && !texture_cache.AreDirectResolveTargetsOnlyDependents(resolve_info)));
+       (skip_memory != 2 && !texture_cache.AreDirectResolveTargetsOnlyDependents(resolve_info)));
 
   bool copied = false;
   if (write_memory) {
