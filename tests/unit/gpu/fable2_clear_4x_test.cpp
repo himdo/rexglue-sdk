@@ -86,10 +86,11 @@ struct ClearDraw {
     regs[T::kRegisterIndex] = value.value;
   }
 
-  void SetVertices(const std::vector<std::pair<f32, f32>>& positions) {
+  void SetVertices(const std::vector<std::pair<f32, f32>>& positions, f32 green = 0.0f,
+                   f32 alpha = 1.0f) {
     auto* data = rex::test::GetTestMemory().TranslatePhysical<rex::be_f32*>(kVertexBase);
     for (const auto& [x, y] : positions) {
-      for (f32 value : {x, y, 0.5f, 1.0f, 0.0f, 0.0f, 1.0f}) {
+      for (f32 value : {x, y, 0.5f, 1.0f, green, 0.0f, alpha}) {
         *data++ = value;
       }
     }
@@ -153,6 +154,46 @@ TEST_CASE("fable2 clear through a 4x view without a pixel shader clears depth", 
   CHECK(clear->depth);
   CHECK_FALSE(clear->color);
   CHECK(clear->bottom == 32);
+}
+
+TEST_CASE("fable2 clear of only the stencil is decoded as such", "[gpu]") {
+  ClearDraw draw;
+  CHECK_FALSE(draw.Decode()->depth->is_stencil_only);
+  draw.depth_control.z_enable = 0;
+  // Not together with a color.
+  CHECK_FALSE(draw.Decode());
+  draw.has_pixel_shader = false;
+  const auto clear = draw.Decode();
+  REQUIRE(clear);
+  REQUIRE(clear->depth);
+  CHECK(clear->depth->is_stencil_only);
+  CHECK((clear->depth->value & 0xFF) == 3);
+}
+
+TEST_CASE("fable2 clear of float color is decoded if the format holds the value", "[gpu]") {
+  ClearDraw draw;
+  draw.Set<reg::RB_COLOR_INFO>(
+      [](auto& r) { r.color_format = xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT; });
+  const std::vector<std::pair<f32, f32>> rectangle = {
+      {8.0f, 0.0f}, {320.0f, 0.0f}, {320.0f, 64.0f}};
+  SECTION("exactly") {
+    draw.SetVertices(rectangle, 31.875f);
+    const auto clear = draw.Decode();
+    REQUIRE(clear);
+    REQUIRE(clear->color);
+    CHECK(xenos::Float7e3To32(clear->color->value & 0x3FF) == 1.0f);
+    CHECK(((clear->color->value >> 10) & 0x3FF) == 0x3FF);
+    CHECK(((clear->color->value >> 20) & 0x3FF) == 0);
+    CHECK(clear->color->value >> 30 == 3);
+  }
+  SECTION("not exactly") {
+    draw.SetVertices(rectangle, 0.3f);
+    CHECK_FALSE(draw.Decode());
+  }
+  SECTION("not the alpha") {
+    draw.SetVertices(rectangle, 0.0f, 0.5f);
+    CHECK_FALSE(draw.Decode());
+  }
 }
 
 TEST_CASE("fable2 clears that do not replace a whole rectangle are drawn", "[gpu]") {

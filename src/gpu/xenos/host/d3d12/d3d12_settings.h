@@ -69,6 +69,11 @@ class D3D12Settings : public SettingOwner {
       "keeping its contents, when more is needed, instead of always reaching around the "
       "whole EDRAM. Saves video memory, most with resolution scaling",
       kInitOnly);
+  REX_SETTING(
+      bool, skip_unused_stencil_bits, true,
+      "When a depth and stencil buffer is copied between host render targets on a GPU where "
+      "a pixel shader can't write the stencil, draw only the stencil bits that the title "
+      "may have set instead of all eight");
   REX_SETTING(bool, tiled_shared_memory, true, "Use tiled shared memory", kRequiresRestart);
   REX_SETTING(bool, allow_tearing, true, "Allow variable refresh rate and tearing");
   REX_SETTING(bool, debug, false, "Enable Direct3D 12 and DXGI debug layer", kInitOnly);

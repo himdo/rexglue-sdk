@@ -1739,7 +1739,8 @@ TileMerge::Draw VulkanRenderTargetCache::GetTileMergeDrawAction(u64 bin_select, 
 
 bool VulkanRenderTargetCache::TryForwardClearThrough4xView(
     const fable2::ClearThrough4xView& clear) {
-  if (IsDrawResolutionScaled()) {
+  if (IsDrawResolutionScaled() || (clear.depth && clear.depth->is_stencil_only) ||
+      (clear.color && clear.color->format == xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT)) {
     return false;
   }
   const Transfer::Rectangle view_rectangle = {clear.left, clear.top, clear.right - clear.left,

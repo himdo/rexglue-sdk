@@ -637,6 +637,12 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
    */
   bool TakeOwnershipForClear(const ClearTarget& target, std::vector<Transfer>& transfers_out);
 
+  /**
+   * Whether the render target owns all the rows of tiles that the rectangle touches, so that a part
+   * of what it holds there can be changed without transferring anything to it.
+   */
+  bool IsOwnerOfRectangle(const ClearTarget& target) const;
+
   virtual void RequestPixelShaderInterlockBarrier() {}
 
   /** Clears the ownership ranges after a barrier committed interlocked writes to all EDRAM. */

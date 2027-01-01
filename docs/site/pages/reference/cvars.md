@@ -403,6 +403,7 @@ Compatibility and debugging switches. Leave these at the default. Change one onl
 | `gpu.d3d12.render_target_path` | `string` | `""` | init only | How render targets are emulated, not a folder. `rtv` uses render target views and `rov` uses rasterizer ordered views. When empty, the driver uses rasterizer ordered views on an Intel adapter that supports them, and render target views on any other adapter. Any other value is refused. |
 | `gpu.d3d12.rt_pipeline_prewarm` | `bool` | `false` | init only | Record the render targets and the internal pipelines that the render target cache creates, and create them at the next start instead of at the first use, where they cause a hitch. |
 | `gpu.d3d12.fit_render_target_height` | `bool` | `true` | init only | Give each host render target only the height that the title uses, and make it taller, keeping its contents, when more is needed. Saves video memory, most with resolution scaling. Only for the `rtv` path. |
+| `gpu.d3d12.skip_unused_stencil_bits` | `bool` | `true` |  | When a depth and stencil buffer is copied between host render targets on a GPU where a pixel shader can not write the stencil, draw only the stencil bits that the title may have set, instead of all eight. Only for the `rtv` path. |
 | `gpu.d3d12.tiled_shared_memory` | `bool` | `true` | requires restart | Use tiled shared memory. |
 | `gpu.d3d12.debug` | `bool` | `false` | init only | Enable the Direct3D 12 and DXGI debug layer. |
 | `gpu.d3d12.break_on_error` | `bool` | `false` |  | Break into the debugger on a Direct3D 12 validation error. |

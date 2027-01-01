@@ -261,7 +261,37 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
       std::swap(descriptor_srv_, other.descriptor_srv_);
       std::swap(descriptor_srv_stencil_, other.descriptor_srv_stencil_);
       std::swap(resource_state_, other.resource_state_);
+      std::swap(stencil_row_bits_, other.stencil_row_bits_);
     }
+
+    /**
+     * The stencil bits that may be 1 somewhere in each row of tiles of a depth render target, so
+     * transfers don't need to draw those that are 0 everywhere. Known after InitializeStencil.
+     */
+    bool IsStencilInitialized() const { return !stencil_row_bits_.empty(); }
+    void InitializeStencil(u8 value) { stencil_row_bits_.assign(tile_rows_, value); }
+    u8 GetPossibleStencilBits() const {
+      u8 bits = stencil_row_bits_.empty() ? UINT8_MAX : 0;
+      for (const u8 row_bits : stencil_row_bits_) {
+        bits |= row_bits;
+      }
+      return bits;
+    }
+    u8 GetPossibleStencilBits(u32 row) const {
+      return row < stencil_row_bits_.size() ? stencil_row_bits_[row] : UINT8_MAX;
+    }
+    void AddPossibleStencilBits(u8 bits, u32 first_row, u32 end_row) {
+      for (u32 row = first_row; row < end_row && row < stencil_row_bits_.size(); ++row) {
+        stencil_row_bits_[row] |= bits;
+      }
+    }
+    /** For rows that are overwritten whole. */
+    void SetPossibleStencilBits(u8 bits, u32 first_row, u32 end_row) {
+      for (u32 row = first_row; row < end_row && row < stencil_row_bits_.size(); ++row) {
+        stencil_row_bits_[row] = bits;
+      }
+    }
+
     const gpu::d3d12::D3D12CPUDescriptorPool::Descriptor& GetDescriptorDraw() const {
       return descriptor_draw_;
     }
@@ -301,11 +331,24 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     gpu::d3d12::D3D12CPUDescriptorPool::Descriptor descriptor_srv_;
     gpu::d3d12::D3D12CPUDescriptorPool::Descriptor descriptor_srv_stencil_;
     D3D12_RESOURCE_STATES resource_state_;
+    std::vector<u8> stencil_row_bits_;
     /** Temporary storage for indices in transfers and dumps. */
     u32 temporary_srv_descriptor_index_ = UINT32_MAX;
     u32 temporary_srv_descriptor_index_stencil_ = UINT32_MAX;
     u32 temporary_sort_index_ = 0;
   };
+
+  /** Updates the possible stencil bits for a draw with the current registers. */
+  void TrackStencilDraw(D3D12RenderTarget& render_target,
+                        xenos::reg::RB_DEPTHCONTROL normalized_depth_control) const;
+  /** Updates the possible stencil bits for a rectangle, in guest pixels, cleared to a value. */
+  static void TrackStencilClear(D3D12RenderTarget& render_target,
+                                const Transfer::Rectangle& rectangle, u8 value);
+  /** Updates the possible stencil bits for ownership transfers into the render target. */
+  static void TrackStencilTransfers(D3D12RenderTarget& render_target,
+                                    const std::vector<Transfer>& transfers);
+  /** Clears the stencil alone if the render target already owns all of the rectangle. */
+  bool TryClearStencil(const ClearTarget& target, u8 value);
 
   enum TransferCBVRegister : u8 {
     kTransferCBVRegisterStencilMask,

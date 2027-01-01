@@ -87,10 +87,12 @@ std::optional<ClearThrough4xView> GetClearThrough4xView(
   // What the clear writes.
   const xenos::reg::RB_DEPTHCONTROL depth_control = normalized_depth_control;
   bool writes_depth = false;
+  const bool is_stencil_only = !depth_control.z_enable && depth_control.stencil_enable;
   if (depth_control.z_enable || depth_control.stencil_enable) {
-    // Only depth and stencil replaced together (the host clears both).
-    if (!depth_control.z_enable || !depth_control.z_write_enable ||
-        depth_control.zfunc != xenos::CompareFunction::kAlways || !depth_control.stencil_enable ||
+    // The stencil alone, or depth and stencil replaced together.
+    if ((!is_stencil_only && (!depth_control.z_write_enable ||
+                              depth_control.zfunc != xenos::CompareFunction::kAlways)) ||
+        !depth_control.stencil_enable ||
         depth_control.stencilfunc != xenos::CompareFunction::kAlways ||
         depth_control.stencilzpass != xenos::StencilOp::kReplace ||
         regs.Get<xenos::reg::RB_STENCILREFMASK>().stencilwritemask != 0xFF) {
@@ -115,7 +117,7 @@ std::optional<ClearThrough4xView> GetClearThrough4xView(
     }
     writes_color = true;
   }
-  if (!writes_depth && !writes_color) {
+  if ((!writes_depth && !writes_color) || (is_stencil_only && writes_color)) {
     return Reject();
   }
 
@@ -214,7 +216,7 @@ std::optional<ClearThrough4xView> GetClearThrough4xView(
             ? xenos::Float32To20e4(depth, true)
             : static_cast<u32>(static_cast<f64>(std::min(depth, 1.0f)) * 0xFFFFFF + 0.5);
     clear.depth = {depth_info.depth_base, depth_info.depth_format,
-                   ((depth_bits & 0xFFFFFF) << 8) | stencil};
+                   ((depth_bits & 0xFFFFFF) << 8) | stencil, is_stencil_only};
   }
   if (writes_color) {
     const auto color_info =
@@ -222,13 +224,15 @@ std::optional<ClearThrough4xView> GetClearThrough4xView(
     if (color_info.color_exp_bias) {
       return Reject();
     }
+    const bool is_7e3 =
+        color_info.color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT;
     f32 color[4];
     for (u32 i = 0; i < 4; ++i) {
       color[i] = values[0][3 + i];
       if (!(color[i] >= 0.0f)) {
         color[i] = 0.0f;
       }
-      color[i] = std::min(color[i], 1.0f);
+      color[i] = std::min(color[i], is_7e3 && i < 3 ? 31.875f : 1.0f);
     }
     u32 clear_value;
     switch (color_info.color_format) {
@@ -244,6 +248,25 @@ std::optional<ClearThrough4xView> GetClearThrough4xView(
                       (static_cast<u32>(color[2] * 1023.0f + 0.5f) << 20) |
                       (static_cast<u32>(color[3] * 3.0f + 0.5f) << 30);
         break;
+      case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT: {
+        // Only values that the format holds exactly. The host keeps others more precisely when
+        // they are drawn.
+        const u32 alpha = static_cast<u32>(color[3] * 3.0f + 0.5f);
+        if (static_cast<f32>(alpha) * (1.0f / 3.0f) != color[3]) {
+          return Reject();
+        }
+        clear_value = alpha << 30;
+        for (u32 i = 0; i < 3; ++i) {
+          u32 component = 0;
+          while (component < 1024 && xenos::Float7e3To32(component) != color[i]) {
+            ++component;
+          }
+          if (component >= 1024) {
+            return Reject();
+          }
+          clear_value |= component << (i * 10);
+        }
+      } break;
       default:
         return Reject();
     }

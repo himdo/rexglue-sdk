@@ -1126,6 +1126,33 @@ std::optional<RenderTargetCache::ClearTarget> RenderTargetCache::FindClearThroug
   return ClearTarget{owner, rectangle};
 }
 
+bool RenderTargetCache::IsOwnerOfRectangle(const ClearTarget& target) const {
+  const RenderTargetKey key = target.render_target->GetKey();
+  const Transfer::Rectangle& rectangle = target.rectangle;
+  if (!rectangle.width_pixels || !rectangle.height_pixels) {
+    return false;
+  }
+  const u32 pitch_tiles = key.GetPitchTiles();
+  const u32 tile_height = xenos::kEDRAMTileHeightSamples >>
+                          static_cast<u32>(key.msaa_samples >= xenos::MSAASamples::k2X);
+  const u32 end =
+      key.base_tiles +
+      ((rectangle.y_pixels + rectangle.height_pixels - 1) / tile_height + 1) * pitch_tiles;
+  for (u32 tile = key.base_tiles + rectangle.y_pixels / tile_height * pitch_tiles; tile < end;) {
+    const u32 wrapped = tile & (xenos::kEDRAMTileCount - 1);
+    auto range = ownership_ranges_.upper_bound(wrapped);
+    if (range == ownership_ranges_.begin()) {
+      return false;
+    }
+    --range;
+    if (range->second.render_target != key || range->second.end_tiles <= wrapped) {
+      return false;
+    }
+    tile += range->second.end_tiles - wrapped;
+  }
+  return true;
+}
+
 bool RenderTargetCache::TakeOwnershipForClear(const ClearTarget& target,
                                               std::vector<Transfer>& transfers_out) {
   transfers_out.clear();

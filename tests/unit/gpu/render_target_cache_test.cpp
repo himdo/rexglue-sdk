@@ -82,6 +82,7 @@ class TestRenderTargetCache final : public rex::gpu::RenderTargetCache {
   using RenderTargetCache::GetLastUpdateAccumulatedRenderTargets;
   using RenderTargetCache::GetLastUpdateTransfers;
   using RenderTargetCache::GetRenderTargetsHostMemoryUsage;
+  using RenderTargetCache::IsOwnerOfRectangle;
   using RenderTargetCache::RenderTarget;
   using RenderTargetCache::TakeOwnershipForClear;
   using RenderTargetCache::Transfer;
@@ -488,6 +489,25 @@ REX_TEST_CASE("A resolve source is the one render target that owns all of it",
     REQUIRE(fixture.DrawColor(100 + 10 * 16, ColorRenderTargetFormat::k_2_10_10_10, 16));
     CHECK_FALSE(cache.FindResolveSource(resolve));
   }
+}
+
+REX_TEST_CASE("A render target owns a rectangle if it owns every row of tiles it touches",
+              "[gpu][render_target]") {
+  CacheFixture fixture;
+  TestRenderTargetCache& cache = fixture.cache;
+  // 16 tiles of 80x16 pixels a row, around the end of EDRAM.
+  TestRenderTargetCache::RenderTarget* render_target =
+      fixture.DrawColor(2048 - 16 * 16, ColorRenderTargetFormat::k_8_8_8_8, 720);
+  REQUIRE(render_target != nullptr);
+  CHECK(cache.IsOwnerOfRectangle({render_target, {0, 0, 1280, 720}}));
+  CHECK_FALSE(cache.IsOwnerOfRectangle({render_target, {0, 0, 1280, 736}}));
+  CHECK_FALSE(cache.IsOwnerOfRectangle({render_target, {0, 0, 0, 720}}));
+
+  // The rows from 320 to 352.
+  REQUIRE(fixture.DrawColor(4 * 16, ColorRenderTargetFormat::k_2_10_10_10, 32));
+  CHECK(cache.IsOwnerOfRectangle({render_target, {0, 0, 1280, 320}}));
+  CHECK_FALSE(cache.IsOwnerOfRectangle({render_target, {0, 319, 8, 2}}));
+  CHECK(cache.IsOwnerOfRectangle({render_target, {0, 352, 1280, 8}}));
 }
 
 REX_TEST_CASE("A clear through a 4x view goes to the render target that holds the memory",

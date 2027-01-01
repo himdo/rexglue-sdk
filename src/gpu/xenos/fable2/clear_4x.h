@@ -47,6 +47,8 @@ struct ClearThrough4xView {
      * surfaces to some values this way).
      */
     u32 value;
+    /** Only the stencil is replaced, and the depth is kept. Without a color then. */
+    bool is_stencil_only;
   };
   struct Color {
     u32 base_tiles;
