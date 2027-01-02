@@ -113,19 +113,10 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
   bool RequestRange(u32 start, u32 length);
 
   /**
-   * Returns whether any page may have become invalid since the last call, so that ranges requested
-   * before must be requested again. Called on the GPU thread, before the ranges of a draw are
-   * collected: an invalidation after the call is returned by the next one.
-   */
-  bool TakePagesInvalidated() {
-    return pages_invalidated_.load(std::memory_order_relaxed) &&
-           pages_invalidated_.exchange(false, std::memory_order_acquire);
-  }
-
-  /**
    * Marks the range as modified by the CPU and invalidates GPU written pages inside it. Unless
-   * exact_range or exact write invalidation is set, the range widens to the nearest GPU written
-   * pages within its 64-page block. Called with the memory watch lock held.
+   * exact_range or exact write invalidation is set, the range widens within its 64-page block to
+   * the nearest GPU written page or watched range of at least kMinPagesLimitingWidening pages.
+   * Called with the memory watch lock held.
    *
    * @param exact_range True to invalidate only the pages in the range.
    * @return The invalidated range as start address and length.
@@ -139,6 +130,15 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
   void SetExactWriteInvalidation(bool exact);
 
   /**
+   * Returns a count that grows each time pages may lose their valid state other than by a GPU
+   * write, as on a CPU write. A caller that saw the same count before its last request knows no
+   * requested page has been invalidated since. Takes no lock.
+   */
+  u64 GetInvalidationGeneration() const {
+    return invalidation_generation_.load(std::memory_order_acquire);
+  }
+
+  /**
    * When guest memory is uploaded to the GPU again, compare each page with a hash of what was last
    * uploaded and skip the copy for unchanged pages. Called on the GPU thread, before the first
    * request.
@@ -146,8 +146,9 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
   void SetSkipUnchangedUploads(bool skip);
 
   /**
-   * When a CPU write fault invalidates the memory around it, stop at watched ranges (textures) that
-   * the write doesn't touch instead of invalidating them too. Called before the first request.
+   * When a CPU write fault invalidates the memory around it, stop at every watched range (texture)
+   * that the write doesn't touch, also at those below kMinPagesLimitingWidening pages. Called
+   * before the first request.
    */
   void SetSpareTextures(bool spare);
 
@@ -179,6 +180,19 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
   bool IsRangeGPUWritten(u32 start, u32 length) const;
 
   /**
+   * Records a store of the command processor to guest memory. Fetches see it after
+   * ApplyCommandProcessorWrites, as on the console after a fetch cache invalidate. Runs on the GPU
+   * thread.
+   */
+  void RangeWrittenByCommandProcessor(u32 start, u32 length);
+
+  /**
+   * Invalidates the pages of the recorded command processor stores, except the ones holding data
+   * the GPU wrote. Runs on the GPU thread, also before the GPU writes memory.
+   */
+  void ApplyCommandProcessorWrites();
+
+  /**
    * Returns true when every page of the range holds the current guest data, uploaded or written by
    * the GPU and not invalidated by the CPU since.
    *
@@ -188,6 +202,16 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
    * @return True when no page of the range is invalid.
    */
   bool IsRangeValid(const ScopeGuard& lock, u32 start, u32 length) const;
+
+  /**
+   * Returns true when the host copy of a page of the range may differ from guest memory, after a
+   * GPU write or with a command processor store not applied. Also true for a range out of bounds.
+   * Runs on the GPU thread and takes the memory watch lock.
+   *
+   * @param start The first byte of the range.
+   * @param length The range length in bytes.
+   */
+  bool MayRangeDifferFromGuestMemory(u32 start, u32 length) const;
 
  protected:
   SharedMemory(IPhysicalMemory& memory, IPhysicalWriteWatch& watch);
@@ -260,17 +284,17 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
    * @param length The range length in bytes, not zero.
    */
   bool AreAllPagesValidUnlocked(u32 start, u32 length);
+  /** Like AreAllPagesValidUnlocked, for at least one page of the range. */
+  bool IsAnyPageValidUnlocked(u32 page_first, u32 page_last);
 
   /**
    * Finds the pages of sorted, merged ranges that are not valid, and uploads them.
    *
    * @param merged The ranges as start and length pairs, in bounds, sorted and not overlapping.
    * @param merged_count The number of ranges.
-   * @param request_count The number of ranges that were requested, for the profile plot.
    * @return Whether the upload succeeded.
    */
-  bool UploadMergedRanges(const std::pair<u32, u32>* merged, size_t merged_count,
-                          size_t request_count);
+  bool UploadMergedRanges(const std::pair<u32, u32>* merged, size_t merged_count);
 
   /**
    * Leaves in upload_ranges_ only the pages whose guest data differs from what
@@ -307,14 +331,17 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
   bool exact_write_invalidation_ = false;
   /** Guarded by the memory watch lock. */
   bool spare_textures_ = false;
+  /** Grows after pages are invalidated other than by a GPU write. */
+  std::atomic<u64> invalidation_generation_{0};
 
   /** Ranges to upload, generated by RequestRanges. */
   std::vector<std::pair<u32, u32>> upload_ranges_;
   /** Ranges merged by RequestRanges, used only on the GPU thread. */
   std::vector<std::pair<u32, u32>> merged_ranges_;
 
-  /** Set after valid bits are cleared, on any thread. */
-  std::atomic<bool> pages_invalidated_{false};
+  static constexpr size_t kMaxCommandProcessorWrites = 64;
+  /** First and last pages of the command processor stores not applied, for the GPU thread. */
+  std::vector<std::pair<u32, u32>> command_processor_writes_;
 
   // Members below are guarded by the memory watch lock.
 
@@ -379,6 +406,7 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
   /** Pool sizes for WatchRanges and WatchNodes. */
   static constexpr u32 kWatchRangePoolSize = 8192;
   static constexpr u32 kWatchNodePoolSize = 8192;
+  static constexpr u32 kMinPagesLimitingWidening = 16;
   std::vector<std::unique_ptr<WatchRange[]>> watch_range_pools_;
   std::vector<std::unique_ptr<WatchNode[]>> watch_node_pools_;
   u32 watch_range_current_pool_allocated_ = 0;

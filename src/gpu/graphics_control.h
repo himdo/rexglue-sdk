@@ -17,6 +17,7 @@
 #include <rex/guest.h>
 #include <rex/module.h>
 #include <rex/platform.h>
+#include <rex/platform/native_window.h>
 #include <rex/result.h>
 #include <rex/title.h>
 #include <rex/types.h>
@@ -69,6 +70,14 @@ REX_DECLARE_PRIVATE_INTERFACE(IGraphicsControl, 2)
    * BeginPresent.
    */
   virtual void OnSurfaceResized(u32 width, u32 height) = 0;
+
+  /**
+   * Notifies the present thread that the native window changed. The driver receives it through
+   * SetSurface before the next BeginPresent.
+   *
+   * @param window The new window, of type kNone while the window has no surface.
+   */
+  virtual void OnNativeWindowChanged(const NativeWindow& window) = 0;
 
   /**
    * Sets the function that runs posted UI work while Stop waits for the present thread.

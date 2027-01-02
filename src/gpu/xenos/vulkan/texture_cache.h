@@ -21,6 +21,7 @@
 #include "gpu/xenos/vulkan/deferred_command_buffer.h"
 #include "gpu/xenos/vulkan/shader.h"
 #include "gpu/xenos/vulkan/shared_memory.h"
+#include "gpu/xenos/vulkan/texture_host_formats.h"
 #include <rex/hash.h>
 #include "gpu/xenos/host/vulkan/vulkan_mem_alloc.h"
 
@@ -51,6 +52,8 @@ class VulkanTextureCache final : public TextureCache {
       xenos::AnisoFilter aniso_filter : 3;
       u32 mip_min_level : 4;
       u32 mip_base_map : 1; /**< True when fetching is limited to mip_min_level. */
+      /** Border W is 1, only set with a border clamp mode. */
+      u32 force_bc_w_to_max : 1;
     };
 
     SamplerParameters() : value(0) { REX_STATIC_ASSERT_SIZE(*this, sizeof(value)); }
@@ -88,8 +91,10 @@ class VulkanTextureCache final : public TextureCache {
    * usage. Runs within a frame and may bind compute pipelines.
    *
    * @param used_texture_mask Mask of used fetch constants.
+   * @param forced_filtering_texture_mask Mask of the fetch constants that a texture fetch of a
+   *     used shader filters even where the constant has point filters.
    */
-  void RequestTextures(u32 used_texture_mask) override;
+  void RequestTextures(u32 used_texture_mask, u32 forced_filtering_texture_mask = 0) override;
 
   VkImageView GetActiveBindingOrNullImageView(u32 fetch_constant_index,
                                               xenos::FetchOpDimension dimension, bool is_signed);
@@ -196,20 +201,8 @@ class VulkanTextureCache final : public TextureCache {
     kLoadDescriptorSetCount,
   };
 
-  struct HostFormat {
-    LoadShaderIndex load_shader;
-    VkFormat format = VK_FORMAT_UNDEFINED; /**< No integer formats, which are not filterable. */
-    bool block_compressed = false; /**< True when kept compressed with the guest block size. */
-
-    bool linear_filterable = false;
-  };
-
-  struct HostFormatPair {
-    HostFormat format_unsigned;
-    HostFormat format_signed;
-    u32 swizzle = 0; /**< Maps Xenos swizzle components to Vulkan format components. */
-    bool unsigned_signed_compatible = false;
-  };
+  using HostFormat = VulkanTextureHostFormat;
+  using HostFormatPair = VulkanTextureHostFormatPair;
 
   class VulkanTexture final : public Texture {
    public:
@@ -352,6 +345,8 @@ class VulkanTextureCache final : public TextureCache {
   bool InitializeScaledResolveBuffer();
   void ShutdownScaledResolveBuffer();
 
+  /** The formats for decompressing blocks when loading, without a load shader if there are none. */
+  HostFormatPair GetDecompressedHostFormatPair(xenos::TextureFormat format) const;
   const HostFormatPair& GetHostFormatPair(TextureKey key) const;
 
   /** Creates a texture, or with is_3d_as_2d the 2D image of a slice of a 3D one. */
@@ -371,30 +366,31 @@ class VulkanTextureCache final : public TextureCache {
   // VMA suballocates because some drivers limit allocations to 4096.
   VmaAllocator vma_allocator_ = VK_NULL_HANDLE;
 
-  static const HostFormatPair kBestHostFormats[64];
+  static constexpr const HostFormatPair (&kBestHostFormats)[64] =
+      texture_host_formats::kBestHostFormats;
   static const HostFormatPair kHostFormatGBGRUnaligned;
   static const HostFormatPair kHostFormatBGRGUnaligned;
-  static const HostFormatPair kHostFormatDXT1Unaligned;
-  static const HostFormatPair kHostFormatDXT23Unaligned;
-  static const HostFormatPair kHostFormatDXT45Unaligned;
-  static const HostFormatPair kHostFormatDXNUnaligned;
-  static const HostFormatPair kHostFormatDXT5AUnaligned;
   HostFormatPair host_formats_[64];
   /**
    * Whether the host supports the copies direct resolves make into textures of each guest format,
    * one bit per format, none with the setting off.
    */
   u64 direct_resolve_formats_ = 0;
+  /** For block compressed formats whose blocks the load shader decompresses. */
+  HostFormatPair host_formats_decompressed_[64];
+  /** For keys that IsSampledBlockCompressed is true for. */
+  HostFormatPair host_formats_block_compressed_[64];
+  /** For keys with linear_components of formats without blocks. */
+  HostFormatPair host_formats_linear_[64];
 
   VkPipelineLayout load_pipeline_layout_ = VK_NULL_HANDLE;
   std::array<VkPipeline, kLoadShaderCount> load_pipelines_{};
   std::array<VkPipeline, kLoadShaderCount> load_pipelines_scaled_{};
 
   std::array<VkDeviceMemory, 2> null_images_memory_{};
-  VkImage null_image_2d_array_cube_ = VK_NULL_HANDLE;
+  VkImage null_image_2d_array_ = VK_NULL_HANDLE;
   VkImage null_image_3d_ = VK_NULL_HANDLE;
   VkImageView null_image_view_2d_array_ = VK_NULL_HANDLE;
-  VkImageView null_image_view_cube_ = VK_NULL_HANDLE;
   VkImageView null_image_view_3d_ = VK_NULL_HANDLE;
   bool null_images_cleared_ = false;
 
@@ -413,14 +409,12 @@ class VulkanTextureCache final : public TextureCache {
 
   /**
    * The last GetSamplerParameters result of each fetch constant, which only depends on the fetch
-   * constant, the filters of the binding, the anisotropic override and
-   * allow_invalid_fetch_constants.
+   * constant, the filters of the binding and the anisotropic override.
    */
   struct SamplerParametersMemo {
     u32 fetch_dwords[6];
     u32 binding_filters;
     i32 anisotropic_override;
-    bool allow_invalid_fetch_constants;
     bool valid;
     SamplerParameters parameters;
   };

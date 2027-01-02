@@ -44,14 +44,7 @@ class D3D12Settings : public SettingOwner {
               "Use approximate compare for alpha test values to prevent flickering on NVIDIA "
               "graphics cards");
   REX_SETTING(bool, dxbc_switch, true, "Use switch statements in DXBC");
-  REX_SETTING(bool, dxbc_clamp_relative_float_constants, true,
-              "Clamp relatively addressed float constant indices (c[a0+N], c[aL+N]) to 0..255 so "
-              "an out-of-range index can't read outside the constant buffer (prevents AMD GPU "
-              "hangs). Applied at translation, needs a restart",
-              kRequiresRestart);
   REX_SETTING(bool, dxbc_source_map, false, "Generate source maps for DXBC");
-  REX_SETTING(bool, draw_resolution_scaled_texture_offsets, true,
-              "Scale texture offsets with draw resolution");
   REX_SETTING(bool, native_stencil_value_output_intel, false,
               "Native stencil value output for Intel");
   REX_SETTING(std::string, render_target_path, "",

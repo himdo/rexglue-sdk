@@ -19,6 +19,7 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <span>
 #include <thread>
 #include <string>
 #include <unordered_map>
@@ -41,8 +42,10 @@
 #include <rex/platform/sync.h>
 #include "gpu/xenos/frame_limiter.h"
 #include "gpu/xenos/guest_frame_log.h"
+#include "gpu/xenos/screen_extent.h"
 #include "gpu/xenos/host/presenter.h"
 #include "gpu/xenos/host_perf_log.h"
+#include "gpu/xenos/readback_policy.h"
 #include "gpu/xenos/xenos_export.h"
 
 namespace rex::gpu {
@@ -50,13 +53,6 @@ namespace rex::gpu {
 class XenosGraphicsDriverBase;
 class XenosSettings;
 class Shader;
-
-enum class ReadbackResolveMode : u8 {
-  kDisabled,
-  kFast,
-  kSome,
-  kFull,
-};
 
 struct SwapState {
   // Lock must be held when changing data in this structure.
@@ -97,11 +93,6 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   XenosGraphicsDriverBase& GetGraphicsDriver() const { return *graphics_system_; }
 
   virtual ~CommandProcessor();
-
-  u32 GetCounter() const { return counter_; }
-  void IncrementCounter() {
-    CallInThread([this] { counter_++; });
-  }
 
   Shader* GetActiveVertexShader() const { return active_vertex_shader_; }
   Shader* GetActivePixelShader() const { return active_pixel_shader_; }
@@ -162,6 +153,9 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   /** Value in an occlusion query result that marks it finished. */
   static constexpr u32 kQueryFinished = std::byteswap(0xFFFFFEEDu);
 
+  /** The GPU clock, which event writes with the counter bit report, over the guest time base. */
+  static constexpr u32 kGPUClocksPerGuestTick = 10;
+
   static constexpr u32 kReadbackBufferSizeIncrement = 16 * 1024 * 1024;
   static constexpr size_t kMaxReadbackBuffers = 256;
   static constexpr u64 kReadbackBufferEvictionAgeFrames = 60;
@@ -209,6 +203,14 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   void InvalidateVertexBufferResidencyRange(u32 first_vfetch, u32 last_vfetch);
 
   /**
+   * Marks every vertex fetch constant as needing a new upload when guest memory was invalidated
+   * since the last draw. Call before gathering the ranges.
+   *
+   * @param memory_generation The invalidation generation of the shared memory.
+   */
+  void RevalidateVertexBufferResidency(u64 memory_generation);
+
+  /**
    * Set by the PM4 draw opcode dispatch: true for PM4_DRAW_INDX_2 (the
    * EDRAM-resolve copy the hero/dog texture blit uses), false for PM4_DRAW_INDX.
    * The force-readback gate requires this, otherwise regular indexed draws that
@@ -219,6 +221,7 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   bool may_require_readback_resolve_ = false;
 
   u64 vertex_buffers_in_sync_[2] = {};
+  u64 vertex_buffers_sync_generation_ = 0;
 
   struct IndexBuffer {
     xenos::IndexFormat format = xenos::IndexFormat::kInt16;
@@ -226,6 +229,8 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
     u32 count = 0;
     u32 guest_base = 0;
     size_t length = 0;
+    /** The packet dwords that hold the indices of SourceSelect::kImmediate, in host endian. */
+    std::span<const u32> immediate_indices;
   };
 
   void WorkerThreadMain();
@@ -245,6 +250,8 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   void CallInThreadNoWait(rex::MoveOnlyFunction<void()> fn);
   bool HasPendingFns();
   void RunPendingFns();
+  /** Stores a dword of a packet to guest memory, with the swap in the address's low 2 bits. */
+  void StorePacketDword(u32 address, u32 value);
   virtual bool SetupContext() = 0;
   virtual void ShutdownContext() = 0;
 
@@ -286,6 +293,10 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
    * from the WAIT_REG_MEM loop.
    */
   virtual void SyncCoherency();
+  /** Called after a packet stored to guest memory, with the physical address of the store. */
+  virtual void OnPacketMemoryWrite([[maybe_unused]] u32 address, [[maybe_unused]] u32 length) {}
+  /** Called where fetches have to see the stores of the packets before. */
+  virtual void OnFetchCacheInvalidate() {}
   /**
    * Called whenever the command processor is about to wait for work to arrive, and for every
    * WAIT_REG_MEM poll that did not match, before the back-off.
@@ -339,6 +350,12 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   bool ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, u32 packet, u32 count);
   bool ExecutePacketType3_INDIRECT_BUFFER(memory::RingBuffer* reader, u32 packet, u32 count);
   bool ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reader, u32 packet, u32 count);
+  /**
+   * Waits until the masked register or memory value compares with the reference as WAIT_REG_MEM's
+   * function 0 to 7 does, or until the worker stops.
+   */
+  void WaitForRegisterOrMemory(memory::RingBuffer* reader, bool is_memory, u32 poll_reg_addr,
+                               u32 wait_function, u32 ref, u32 mask, u32 wait);
   bool ExecutePacketType3_REG_RMW(memory::RingBuffer* reader, u32 packet, u32 count);
   bool ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader, u32 packet, u32 count);
   bool ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader, u32 packet, u32 count);
@@ -455,8 +472,8 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   std::queue<rex::MoveOnlyFunction<void()>> pending_fns_;
 
   std::vector<u32> me_bin_;
+  std::vector<u32> immediate_indices_;
 
-  u32 counter_ = 0;
   FrameLimiter frame_limiter_;
   GuestFrameLog guest_frame_log_;
   WorkStats work_stats_;

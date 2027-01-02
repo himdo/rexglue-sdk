@@ -52,6 +52,7 @@ class GraphicsSystem final : public rex::gpu::IGraphicsSystem, public IGraphicsC
   void WriteRegister(u32 index, u32 value) override;
   void PaceVdSwap() override;
   void OnSurfaceResized(u32 width, u32 height) override;
+  void OnNativeWindowChanged(const NativeWindow& window) override;
   void SetUIPump(MoveOnlyFunction<bool(std::chrono::milliseconds)> serve) override;
 
   /**

@@ -19,7 +19,7 @@ struct DirectConvertConstants {
   u32 size[2];          /**< In pixels. */
   i32 sample_0;         /**< Host sample index. */
   i32 sample_1;         /**< Averaged with sample_0, or -1. */
-  u32 round_depth;      /**< Whether float24 depth rounds to the nearest even. */
+  u32 round_depth;      /**< Whether float24 depth rounds to the nearest, ties up. */
 };
 
 /**

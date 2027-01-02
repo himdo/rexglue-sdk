@@ -23,7 +23,7 @@
 
 #include "fake_title_context.h"
 #include "gpu/xenos/fable2/clear_4x.h"
-#include "gpu/xenos/pipeline/shader/shader.h"
+#include "xenos/shader/shader.h"
 #include "test_memory.h"
 #include "ucode_corpus.h"
 

@@ -17,7 +17,7 @@
 #include <rex/guest.h>
 #include <rex/types.h>
 #include <rex/xenos/register.h>
-#include "gpu/xenos/pipeline/shader/shader.h"
+#include "xenos/shader/shader.h"
 #include "gpu/xenos/xenos_export.h"
 
 namespace rex::gpu::fable2 {

@@ -17,7 +17,7 @@
 #include <rex/xenos/state.h>
 #include "gpu/xenos/draw_state.h"
 #include "gpu/xenos/frame_dump.h"
-#include "gpu/xenos/physical_memory.h"
+#include "xenos/physical_memory.h"
 
 namespace rex::gpu::fable2 {
 

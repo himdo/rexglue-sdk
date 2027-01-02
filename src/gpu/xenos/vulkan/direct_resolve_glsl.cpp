@@ -94,7 +94,7 @@ float XeDepthTo20e4AndBack(float host_depth) {
       u += 0xC8000000u;
     }
     if (xe_c.round_depth != 0u) {
-      u += 3u + ((u >> 3u) & 1u);
+      u += 4u;
     }
     f24 = (u >> 3u) & 0xFFFFFFu;
   }

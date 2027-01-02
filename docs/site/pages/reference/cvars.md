@@ -70,9 +70,9 @@ Every program has these settings. Declared by [`Logger`](../app/logging.md). Eac
 | `log.console` | `bool` | `true` | init only | Log to the terminal. |
 | `log.debugger` | `bool` | `true` | init only | Log to an attached debugger, on Windows only. |
 | `log.file` | `bool` | `true` | init only | Log to a file under `app.log_root`. |
-| `log.file_name` | `string` | `""` | init only | Name of the log file. When empty, the file has the name of the program. See [Logging](../app/logging.md#settings). |
+| `log.file_name` | `string` | `""` | init only | Name of the log file. When empty, the file has the name of the app. See [Logging](../app/logging.md#settings). |
 | `log.folder_budget` | `i64` | `0` | init only | Bytes of old log files to keep. When 0, the logger keeps all of them. 0 to 9007199254740992. |
-| `log.pattern` | `string` | `"%^%Y-%m-%d %H:%M:%S.%e %Q %-10n %j %v%$"` | init only | Layout of each line, an spdlog pattern. `%Q` is the level letter and `%j` the thread. |
+| `log.pattern` | `string` | `"%^%Y-%m-%d %H:%M:%S.%e %Q %-10n %j %v%$"` | init only | Layout of each line, an spdlog pattern. `%Q` is the level letter, `%j` the thread and `%w` the frame number, the guest swaps so far, written as `f` and six digits. |
 | `log.color` | `bool` | `false` | init only | Color the terminal output. |
 
 ### log.categories
@@ -89,7 +89,7 @@ Every program has these settings. Declared by `PerfSettings` in `rexbase`.
 
 | Name | Type | Default | Restriction | Meaning |
 |---|---|---|---|---|
-| `perf.profiler` | `bool` | `false` | init only | Start Tracy at startup. Needs a build with Tracy. |
+| `perf.profiler` | `bool` | `false` | init only | Start Tracy at startup. Needs a build with Tracy. See [Profiling with Tracy](../profiling-with-tracy.md). |
 | `perf.alloc_stack_depth` | `i32` | `0` |  | Stack frames Tracy captures per allocation. 0 to 32. |
 | `perf.counters_csv` | `path` | `""` | init only | Write the per frame counters CSV to this file while the title runs. Leave it empty to write none. Works in Debug and RelWithDebInfo builds. Never written to the config file. See [Counters CSV](../running-benchmarks.md#counters-csv). |
 | `perf.exit_after_seconds` | `f64` | `0.0` | init only | End the program with exit code 0 this many seconds after the first frame. Leave it at 0 for no limit. 0.0 to 86400.0. Works in Debug and RelWithDebInfo builds. Never written to the config file. |
@@ -217,7 +217,7 @@ Copies of GPU results back to guest memory, for games that read what they render
 
 | Name | Type | Default | Restriction | Meaning |
 |---|---|---|---|---|
-| `gpu.xenos.readback_resolve` | `string` | `"none"` |  | Copies the result of each render to texture resolve back to guest memory, for games that read it. `none` is off. `fast` reads the previous result, one resolve late, and waits for the GPU only while it has not finished that copy. `some` copies a resolve back only when it has no earlier copy of it, and waits for the GPU then. `full` waits for the GPU and copies every resolve, which is slow. See [Readback Settings](#readback-settings). |
+| `gpu.xenos.readback_resolve` | `string` | `"none"` |  | Copies the result of each render to texture resolve back to guest memory, for games that read it. `none` is off. `fast` copies the previous result of the same resolve, and waits only when the GPU has not finished copying that result yet. `some` copies only the first result of each resolve and never waits after that. `full` waits for the GPU and copies every resolve, which is slow. See [Readback Settings](#readback-settings). |
 | `gpu.xenos.readback_resolve_force_addresses` | `string` | `""` |  | Physical addresses separated by commas, such as `0x12704000`. A resolve to one of them, or to the 64 KB after it, is copied back to guest memory even while `gpu.xenos.readback_resolve` is `none`, so one texture that the game reads costs no readback of the others. |
 | `gpu.xenos.readback_resolve_force_delayed` | `bool` | `true` |  | Copy back a resolve of `gpu.xenos.readback_resolve_force_addresses` one resolve late, as `fast` does. When off, the driver waits for the GPU at each, as Direct3D 12 always does. Vulkan only. |
 | `gpu.xenos.readback_memexport` | `bool` | `true` |  | Copies data that shaders write with memory export back to guest memory, which keeps guest memory coherent and costs GPU and CPU synchronization. See [Readback Settings](#readback-settings). |
@@ -252,7 +252,6 @@ Leave these at the default. Change one only to test whether it removes a renderi
 |---|---|---|---|---|
 | `gpu.xenos.pixel_shader_constant_overrides` | `string` | `""` |  | Changes to float constants of chosen pixel shaders, for finer effects without another shader. Entries are separated by `;`. Each is the ucode hash of a shader in hex, `:` and operations separated by `,`, such as `0123456789ABCDEF:c47.z*rsx,c47.w*rsy,c77.x=0.5`. `*` multiplies and `=` sets the named components. The factor is a number, or `rsx` or `rsy` for the draw resolution scale of an axis. The guest registers do not change. |
 | `gpu.xenos.query_occlusion_fake_sample_count` | `i32` | `1000` |  | The sample count that the game receives for an occlusion query that the host does not run, such as while `gpu.xenos.occlusion_query_enable` is off. 1 to 100000. |
-| `gpu.xenos.allow_invalid_fetch_constants` | `bool` | `false` |  | Use a texture fetch constant of the invalid type. When off, the fetch is skipped with a warning. |
 | `gpu.xenos.mrt_edram_used_range_clamp_to_min` | `bool` | `true` |  | Clamp the used EDRAM range of multiple render targets to the minimum. |
 | `gpu.xenos.execute_unclipped_draw_vs_on_cpu_for_psi_render_backend` | `bool` | `true` |  | Run the vertex shader of an unclipped draw on the CPU when render targets use pixel shader interlock, which is the `rov` path on Direct3D 12 and the `fsi` path on Vulkan. |
 | `gpu.xenos.pre_mask_resolve_l2_block` | `bool` | `true` |  | Mask scaled resolve L2 blocks to the write range before iterating. |
@@ -264,15 +263,15 @@ Leave these at the default. Change one only to test whether it removes a renderi
 | `gpu.xenos.execute_unclipped_draw_vs_on_cpu` | `bool` | `true` |  | Run the vertex shader of an unclipped draw on the CPU. |
 | `gpu.xenos.execute_unclipped_draw_vs_on_cpu_with_scissor` | `bool` | `false` |  | Run the vertex shader of an unclipped draw on the CPU, with the scissor applied. |
 | `gpu.xenos.skip_overwritten_depth_transfers` | `bool` | `false` |  | Do not copy old depth into a render target for a rectangle that replaces all of it. |
-| `gpu.xenos.skip_color_overwrite_transfers` | `bool` | `false` |  | Do not copy old EDRAM contents into a color render target for a rectangle that replaces all of it, without blending or tests. Vulkan only. |
+| `gpu.xenos.skip_color_overwrite_transfers` | `bool` | `false` |  | Do not copy old EDRAM contents into a color render target for a rectangle that replaces all of it, without blending or tests. |
 | `gpu.xenos.skip_layout_mismatch_transfers` | `bool` | `false` |  | Do not copy EDRAM contents between render targets of a different pitch, sample count or pixel size, except to and from 4x MSAA. |
 | `gpu.xenos.edram_forward_4x_clears` | `bool` | `false` |  | Clear the render target that holds the memory when Fable II draws a clear through a 4x MSAA view of it, instead of drawing to a render target for the view and copying that back. Not used with resolution scaling. |
 | `gpu.xenos.edram_merge_tiles` | `bool` | `false` |  | Draw a frame that the title renders in two EDRAM tiles only once: extend the draws of the first tile over the whole frame and drop those of the second. Not used with resolution scaling. Vulkan only. |
 | `gpu.xenos.edram_merge_tiles_early` | `bool` | `true` |  | With `gpu.xenos.edram_merge_tiles`, drop a draw of the second tile before the work to set it up, instead of after it. The picture is the same. Vulkan only. |
 | `gpu.xenos.clear_memory_page_state` | `bool` | `true` |  | Refresh page valid state from GPU written memory each frame. Turning it off can break coherency. |
-| `gpu.xenos.exact_write_invalidation` | `bool` | `false` | requires restart | Invalidate only the pages a CPU write touches, instead of widening up to the nearest GPU written pages within 64 pages. Fewer texture reloads and uploads, more write faults. |
+| `gpu.xenos.exact_write_invalidation` | `bool` | `false` | requires restart | Invalidate only the pages a CPU write touches, which gives fewer texture reloads and uploads but more write faults. When off, a write also invalidates pages around it, within a block of 64 pages, up to the nearest page the GPU wrote or the nearest loaded texture of 16 pages or more. |
 | `gpu.xenos.shared_memory_skip_unchanged_uploads` | `bool` | `false` | requires restart | Compare the contents of invalidated pages with what was uploaded last, and skip the upload and the texture reload of those that did not change. |
-| `gpu.xenos.shared_memory_spare_textures` | `bool` | `false` | requires restart | When a CPU write invalidates the pages around it, stop at textures that the write does not touch, instead of reloading them too. Experimental: some texture changes are only noticed through that reload, and distant scenery of Fable II flickered. |
+| `gpu.xenos.shared_memory_spare_textures` | `bool` | `false` | requires restart | When a CPU write invalidates the pages around it, also stop at textures of less than 16 pages that the write does not touch, instead of reloading them too. Experimental: some texture changes are only noticed through that reload, and distant scenery of Fable II flickered. |
 | `gpu.xenos.shared_memory_protect_ahead` | `bool` | `true` | requires restart | When the first part of a run of pages that a CPU write made writable is uploaded, protect the whole run against writes with one call, instead of a piece for each upload. A block of memory that the title keeps writing before its upload goes back to one piece per upload by itself. |
 | `gpu.xenos.wait_reg_mem_poll_us` | `u32` | `1000` |  | Longest sleep, in microseconds, between polls while a WAIT_REG_MEM packet waits. A long sleep makes the GPU command thread oversleep the counter it waits for. On Windows the last 250 are a busy wait, so 250 or less never lets the CPU rest. 1 to 1000. |
 | `gpu.xenos.log_guest_fps` | `bool` | `false` |  | Write a `[guest-fps]` line to the log every 5 seconds. It has the average frame rate of the game, the slowest frame with the textures loaded, memory uploaded, shaders translated and pipelines created during it, the frames over 33 ms, the host present rate, the waits for the GPU by kind and, on Vulkan, the GPU time per frame by kind of work. |
@@ -283,9 +282,11 @@ Leave these at the default. Change one only to test whether it removes a renderi
 | `gpu.xenos.gpu_sync_at_frame_start` | `bool` | `false` |  | At the start of each frame, wait until the host GPU has finished all earlier work, so it is never more than one frame behind. For a game that rewrites data every frame that the GPU still reads for older frames. It lowers the frame rate where the GPU is the limit. |
 | `gpu.xenos.occlusion_query_enable` | `bool` | `true` |  | Handle occlusion queries on the host. |
 | `gpu.xenos.native_2x_msaa` | `bool` | `true` |  | Use native 2x MSAA. |
+| `gpu.xenos.vertex_math` | `string` | `"fast"` | requires restart | How vertex shaders calculate sums, products and compares, `fast` or `exact`. With `fast`, results differ from the console in rounding. With `exact`, they match the console, and vertex shaders have many more instructions. Applies to both drivers. |
+| `gpu.xenos.texture_fetch` | `string` | `"fast"` | requires restart | How shaders place the coordinates of a texture fetch and round its result, and how DXT1, DXT2_3, DXT4_5, DXN and DXT5A textures are decoded, `fast` or `exact`. With `fast`, the GPU of the host does this at its own precision. With `exact`, the results follow the console, and each fetch has more instructions. Signed or gamma textures of these formats, and those with a width or height that is not a multiple of 4, are decoded as on the console with either value. When a shader calls `getWeights` on a texture, its fetches of that texture use the console coordinates with either value. Applies to both drivers. |
 | `gpu.xenos.depth_float24_round` | `bool` | `false` |  | Round float24 depth values. |
 | `gpu.xenos.depth_float24_convert_in_pixel_shader` | `bool` | `false` |  | Convert float24 depth in the pixel shader. |
-| `gpu.xenos.depth_float24_absolute_polygon_offset` | `bool` | `false` |  | Add the constant polygon offset of draws to 24-bit float depth as an absolute value, as the console does. Without it the host depth bias shrinks as the depth gets closer to 0, which leaves too little bias on the far side of reversed shadow maps. The interlock path always does this. Only for the `rtv` path of Direct3D 12 and the `fbo` path of Vulkan. |
+| `gpu.xenos.depth_float24_absolute_polygon_offset` | `bool` | `false` |  | Add the constant polygon offset of draws to 24-bit float depth as an absolute value, as the console does. Without it the host depth bias of negative offsets shrinks as the depth gets closer to 0, which leaves too little bias on the far side of reversed shadow maps. The interlock path always does this. Only for the `rtv` path of Direct3D 12 and the `fbo` path of Vulkan, where it does nothing on a device with an exact depth bias. |
 | `gpu.xenos.depth_bias_shader` | `string` | `""` |  | Ucode hash in hex of one pixel shader. Its draws get `gpu.xenos.depth_bias_shader_units` more depth bias, for layers that relied on exact ties in the guest's 24-bit float depth and flicker on the 32-bit host depth. Only for the `rtv` path of Direct3D 12 and the `fbo` path of Vulkan. |
 | `gpu.xenos.depth_bias_shader_units` | `i32` | `0` |  | Constant depth bias in host units added for `gpu.xenos.depth_bias_shader`. |
 | `gpu.xenos.depth_transfer_not_equal_test` | `bool` | `true` |  | Use the not equal test for depth transfer. |
@@ -293,11 +294,12 @@ Leave these at the default. Change one only to test whether it removes a renderi
 | `gpu.xenos.snorm16_render_target_full_range` | `bool` | `true` |  | Use the full range for SNORM16 render targets. |
 | `gpu.xenos.hdr_output` | `bool` | `false` | init only | Keep the render target that the game resolves into the frontbuffer in float16, and present from that copy, so values above 1 that a replaced final pass writes reach the presenter. Only for the `rtv` path of Direct3D 12. |
 | `gpu.xenos.direct_host_resolve` | `bool` | `true` |  | Resolve from host render targets to shared memory when possible. |
-| `gpu.xenos.resolve_direct_to_texture` | `i32` | `0` | requires restart | Copy resolves of 8888 and 2:10:10:10 render targets straight to the host textures made of their destination, instead of loading those from memory. When 0, off. When 1, for single sampled render targets. When 2, also for averaged 8888 ones. Not used with resolution scaling. 0 to 2. |
+| `gpu.xenos.resolve_direct_to_texture` | `i32` | `0` | requires restart | Copy resolves of 8888 and 2:10:10:10 render targets straight to the host textures made of their destination, instead of loading those from memory. When 0, off. When 1, for single sampled render targets. When 2, also for averaged 8888 ones. Not used with resolution scaling, or for textures with gamma components. 0 to 2. |
 | `gpu.xenos.resolve_direct_mip_chains` | `bool` | `false` |  | With `resolve_direct_to_texture`, also copy to single levels of textures with mips. |
 | `gpu.xenos.resolve_direct_skip_memory` | `i32` | `0` |  | Whether a resolve copied to textures is still written to memory. When 0, always. When 1, not if no other texture holds current data of that memory. When 2, never. Without the write, anything else that reads the memory gets old data. 0 to 2. |
 | `gpu.xenos.resolve_direct_hdr_depth` | `bool` | `false` |  | With `resolve_direct_to_texture`, also copy 2:10:10:10 float color and float24 depth, converted like the path through memory does. |
 | `gpu.xenos.texture_3d_to_2d` | `bool` | `true` |  | Sample 3D textures as 2D textures. |
+| `gpu.xenos.draw_resolution_scaled_texture_offsets` | `bool` | `true` | requires restart | With draw resolution scaling, fetches of a texture loaded from resolution scaled resolves take their instruction offsets (`OffsetX`, `OffsetY`) in host texels, so a blur or shadow filter kernel samples neighboring host texels, and `getWeights` returns the weights between host texels, which matches those offsets in the manual bilinear filters of the XDK's shadow map samples. Off, both are in guest texels. Both drivers; formerly `gpu.d3d12.draw_resolution_scaled_texture_offsets`. |
 
 ### gpu.vulkan
 
@@ -354,7 +356,6 @@ Compatibility and debugging switches. Leave these at the default. Change one onl
 | `gpu.vulkan.reuse_index_buffer_binding` | `bool` | `false` |  | Bind guest memory as the index buffer once, at offset 0, and select the indices of each draw with `firstIndex`, instead of binding it again at their address for every indexed draw. |
 | `gpu.vulkan.batch_edram_dumps` | `bool` | `false` |  | When render targets are written to the EDRAM buffer for a resolve, dump whole rows of tiles with one compute dispatch instead of up to three, and set the EDRAM and source descriptor sets and the first push constants with one call each. |
 | `gpu.vulkan.skip_unused_index_address` | `bool` | `true` |  | Keep the system constant buffer when only the address of the index buffer changed and the vertex shader of the draw does not read it. |
-| `gpu.vulkan.cube_map_edge_filtering_off` | `bool` | `false` |  | Sample cube maps without filtering across the edges of faces. |
 | `gpu.vulkan.log_debug_messages` | `bool` | `true` |  | Log Vulkan debug messages. |
 | `gpu.vulkan.render_pass_clear` | `bool` | `true` |  | Clear the render pass during presentation. |
 | `gpu.vulkan.validation` | `bool` | `false` | init only | Enable the Vulkan validation layers. |
@@ -387,7 +388,7 @@ Compatibility and debugging switches. Leave these at the default. Change one onl
 
 | Name | Type | Default | Restriction | Meaning |
 |---|---|---|---|---|
-| `gpu.d3d12.debug_markers` | `bool` | `false` |  | Debug markers for PIX and RenderDoc. Turns on when RenderDoc is detected. |
+| `gpu.d3d12.debug_markers` | `bool` | `false` |  | Debug markers for PIX and RenderDoc: one per draw with its primitive type, vertex count, index source and shader hashes, and one around each resolve. Turns on when RenderDoc is detected. |
 | `gpu.d3d12.bindless` | `bool` | `true` | requires restart | Use bindless resources where available. |
 | `gpu.d3d12.submit_on_primary_buffer_end` | `bool` | `true` |  | Submit the command list when a PM4 primary buffer ends. |
 | `gpu.d3d12.dxbc_disasm` | `bool` | `false` |  | Dump the DXBC disassembly of shaders. |
@@ -396,9 +397,7 @@ Compatibility and debugging switches. Leave these at the default. Change one onl
 | `gpu.d3d12.native_stencil_value_output` | `bool` | `true` |  | Use native stencil value output. |
 | `gpu.d3d12.use_fuzzy_alpha_epsilon` | `bool` | `false` |  | Compare alpha test values approximately, which prevents flickering on NVIDIA graphics cards. |
 | `gpu.d3d12.dxbc_switch` | `bool` | `true` |  | Use switch statements in DXBC. |
-| `gpu.d3d12.dxbc_clamp_relative_float_constants` | `bool` | `true` | requires restart | Clamp the index of a float constant that a shader addresses relatively to 0 to 255. Without it an index out of range reads outside the constant buffer, which hangs AMD GPUs. |
 | `gpu.d3d12.dxbc_source_map` | `bool` | `false` |  | Generate source maps for DXBC. |
-| `gpu.d3d12.draw_resolution_scaled_texture_offsets` | `bool` | `true` |  | Scale texture offsets with the draw resolution. |
 | `gpu.d3d12.native_stencil_value_output_intel` | `bool` | `false` |  | Use native stencil value output on Intel graphics. |
 | `gpu.d3d12.render_target_path` | `string` | `""` | init only | How render targets are emulated, not a folder. `rtv` uses render target views and `rov` uses rasterizer ordered views. When empty, the driver uses rasterizer ordered views on an Intel adapter that supports them, and render target views on any other adapter. Any other value is refused. |
 | `gpu.d3d12.rt_pipeline_prewarm` | `bool` | `false` | init only | Record the render targets and the internal pipelines that the render target cache creates, and create them at the next start instead of at the first use, where they cause a hitch. |
@@ -559,7 +558,6 @@ Earlier SDK versions had these names for the settings. The old names work in the
 | `xenos.readback_resolve` | `gpu.xenos.readback_resolve` |
 | `xenos.readback_memexport` | `gpu.xenos.readback_memexport` |
 | `xenos.query_occlusion_fake_sample_count` | `gpu.xenos.query_occlusion_fake_sample_count` |
-| `xenos.allow_invalid_fetch_constants` | `gpu.xenos.allow_invalid_fetch_constants` |
 | `xenos.dump_shaders` | `gpu.xenos.dump_shaders` |
 | `xenos.swap_post_effect` | `gpu.xenos.swap_post_effect` |
 | `xenos.store_shaders` | `gpu.xenos.store_shaders` |
@@ -624,7 +622,7 @@ Earlier SDK versions had these names for the settings. The old names work in the
 | `xenos.use_fuzzy_alpha_epsilon` | `gpu.d3d12.use_fuzzy_alpha_epsilon` |
 | `xenos.dxbc_switch` | `gpu.d3d12.dxbc_switch` |
 | `xenos.dxbc_source_map` | `gpu.d3d12.dxbc_source_map` |
-| `xenos.draw_resolution_scaled_texture_offsets` | `gpu.d3d12.draw_resolution_scaled_texture_offsets` |
+| `xenos.draw_resolution_scaled_texture_offsets` | `gpu.xenos.draw_resolution_scaled_texture_offsets` |
 | `vulkan.require_geometry_shader` | `gpu.vulkan.require_geometry_shader` |
 | `vulkan.require_fill_mode_non_solid` | `gpu.vulkan.require_fill_mode_non_solid` |
 | `vulkan.log_debug_messages` | `gpu.vulkan.log_debug_messages` |
@@ -649,7 +647,6 @@ Earlier SDK versions had these names for the settings. The old names work in the
 | `xenos.vulkan_force_convert_quad_lists_to_triangle_lists` | `gpu.vulkan.force_convert_quad_lists_to_triangle_lists` |
 | `xenos.vulkan_render_target_path` | `gpu.vulkan.render_target_path` |
 | `xenos.vulkan_sparse_shared_memory` | `gpu.vulkan.sparse_shared_memory` |
-| `xenos.vulkan_cube_map_edge_filtering_off` | `gpu.vulkan.cube_map_edge_filtering_off` |
 | `hid.mappings_file` | `hid.sdl.mappings_file` |
 | `hid.sdl.background_events` | `hid.background_input` |
 | `ui.video_driver` | `ui.sdl.video_driver` |
@@ -755,6 +752,11 @@ These names have no setting. The registry ignores a value set under one of them,
 | `log.show_thread` | `log.pattern` |
 | `filesystem.game_mount_flags` | `title.game_writable` |
 | `xenos.present_from_non_ui_thread` | Nothing. Presentation no longer depends on a setting. |
+| `gpu.vulkan.cube_map_edge_filtering_off` | Nothing. A cube map filter never crosses the edges of a face. |
+| `xenos.vulkan_cube_map_edge_filtering_off` | Nothing. A cube map filter never crosses the edges of a face. |
+| `gpu.d3d12.dxbc_clamp_relative_float_constants` | Nothing. The index of a float constant always stays in range. |
+| `gpu.xenos.allow_invalid_fetch_constants` | Nothing. A fetch reads its fetch constant whatever the type of the constant. |
+| `xenos.allow_invalid_fetch_constants` | Nothing. A fetch reads its fetch constant whatever the type of the constant. |
 
 These names were removed with no replacement:
 

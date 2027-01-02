@@ -1,10 +1,6 @@
 // Swap colour grade: runs in place on the gamma-corrected guest output, after
 // the gamma ramp and before FXAA / presentation / screenshot capture. Driven by
 // SetSwapColorGrade (the game's photo mode filters).
-//
-// Compile (from this directory):
-//   fxc /nologo /T cs_5_1 /E main /O3 /Vn kColorGradeCS
-//       /Fh bytecode/d3d12_5_1/color_grade_cs.h color_grade.cs.hlsl
 
 cbuffer XeColorGradeConstants : register(b0) {
   uint2 xe_grade_size;

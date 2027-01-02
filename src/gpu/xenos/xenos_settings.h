@@ -67,7 +67,6 @@ class XenosSettings : public SettingOwner {
               "adds GPU and CPU sync cost");
   REX_SETTING(i32, query_occlusion_fake_sample_count, 1000,
               "Fake sample count for occlusion queries", Range{1, 100000});
-  REX_SETTING(bool, allow_invalid_fetch_constants, false, "Allow invalid fetch constants");
   REX_SETTING(std::string, pixel_shader_constant_overrides, "",
               "Per-shader float constant overrides, applied when the pixel shader's constant "
               "buffer is built (the guest registers and the translated shader are unchanged). "
@@ -118,7 +117,7 @@ class XenosSettings : public SettingOwner {
               "Don't copy the previous EDRAM contents into a color render target when the draw "
               "that needs it is a single rectangle writing every pixel of the copied area "
               "unconditionally (no blending, alpha test, discard, depth or stencil test, all "
-              "components written). Vulkan only");
+              "components written)");
   REX_SETTING(bool, skip_layout_mismatch_transfers, false,
               "Don't copy EDRAM contents between two host render targets that lay the same EDRAM "
               "memory out differently (different pitch, sample count or bytes per pixel): the "
@@ -142,19 +141,22 @@ class XenosSettings : public SettingOwner {
   REX_SETTING(bool, clear_memory_page_state, true,
               "Refresh the page valid state from GPU written memory at frame end. Turning it off "
               "lowers CPU cost but may break memory coherency");
-  REX_SETTING(bool, exact_write_invalidation, false,
-              "Invalidate only the pages a CPU write touches instead of up to 64 pages around it. "
-              "Fewer texture reloads, more write faults",
-              kRequiresRestart);
+  REX_SETTING(
+      bool, exact_write_invalidation, false,
+      "Invalidate only the pages a CPU write touches, which gives fewer texture reloads and "
+      "uploads but more write faults. When off, a write also invalidates "
+      "pages around it, within a block of 64 pages, up to the nearest page the GPU wrote or "
+      "the nearest loaded texture of 16 pages or more",
+      kRequiresRestart);
   REX_SETTING(bool, shared_memory_skip_unchanged_uploads, false,
               "When guest memory is uploaded to the GPU again, compare each page with a hash of "
               "what was last uploaded and skip the copy for unchanged pages (and the reload of "
               "textures whose pages are all unchanged)",
               kRequiresRestart);
   REX_SETTING(bool, shared_memory_spare_textures, false,
-              "When a CPU write invalidates the memory around it, stop at textures the write "
-              "doesn't touch instead of reloading them too (experimental: misses texture changes "
-              "that nothing else catches)",
+              "When a CPU write invalidates the memory around it, also stop at textures of less "
+              "than 16 pages that the write doesn't touch instead of reloading them too "
+              "(experimental: misses texture changes that nothing else catches)",
               kRequiresRestart);
   REX_SETTING(bool, shared_memory_protect_ahead, true,
               "After a CPU write made a run of pages writable again, protect the whole run when "
@@ -240,14 +242,24 @@ class XenosSettings : public SettingOwner {
               "before skipping the draw anyway",
               Range{100, 60000});
   REX_SETTING(bool, native_2x_msaa, true, "Enable native 2x MSAA");
+  REX_SETTING(std::string, vertex_math, "fast",
+              "How vertex shaders compute sums, products and compares. \"fast\" uses the host's "
+              "float math. \"exact\" gives the console's results, with more instructions",
+              Allowed("fast", "exact"), kRequiresRestart);
+  REX_SETTING(std::string, texture_fetch, "fast",
+              "How texture fetches place their coordinates and round their results, and how DXT1, "
+              "DXT2_3, DXT4_5, DXN and DXT5A textures are decoded. \"fast\" uses the host's "
+              "sampler and decoder. \"exact\" cuts, rounds and decodes as the console does, with "
+              "more instructions",
+              Allowed("fast", "exact"), kRequiresRestart);
   REX_SETTING(bool, depth_float24_round, false, "Round float24 depth values");
   REX_SETTING(bool, depth_float24_convert_in_pixel_shader, false,
               "Convert float24 depth in pixel shader");
   REX_SETTING(bool, depth_float24_absolute_polygon_offset, false,
               "Host render targets: apply the constant polygon offset of draws into float24 "
               "depth as an absolute value, as the ROV path does, instead of the host's constant "
-              "depth bias, which shrinks with the depth value (too little bias near 0, such as "
-              "on the far side of reversed shadow maps)");
+              "depth bias, which for negative offsets shrinks with the depth value (too little "
+              "bias near 0, such as on the far side of reversed shadow maps)");
   REX_SETTING(std::string, depth_bias_shader, "",
               "Guest pixel shader ucode hash (hex) whose draws get depth_bias_shader_units of "
               "extra host depth bias, for geometry that relies on exact ties in the guest's "
@@ -293,6 +305,10 @@ class XenosSettings : public SettingOwner {
               "destination, through a compute shader that converts them as the path through "
               "memory does");
   REX_SETTING(bool, texture_3d_to_2d, true, "Sample 3D textures as 2D textures");
+  REX_SETTING(bool, draw_resolution_scaled_texture_offsets, true,
+              "With draw resolution scaling, take the texture fetch offsets and getWeights of "
+              "resolution scaled textures in host texels instead of guest texels",
+              kRequiresRestart);
 
  protected:
   XenosSettings() : SettingOwner("gpu.xenos") {}

@@ -19,6 +19,7 @@
 #include "gpu/xenos/shared_memory.h"
 #include <rex/memory.h>
 #include "gpu/xenos/host/vulkan/vulkan_upload_buffer_pool.h"
+#include "gpu/xenos/vulkan/shared_memory_usage.h"
 
 namespace rex::gpu::vulkan {
 
@@ -36,14 +37,7 @@ class VulkanSharedMemory : public SharedMemory {
   void CompletedSubmissionUpdated();
   void EndSubmission();
 
-  enum class Usage : u8 {
-    /** Index buffer, vfetch, compute read, transfer source. */
-    kRead,
-    /** Index buffer, vfetch, memexport. */
-    kGuestDrawReadWrite,
-    kComputeWrite,
-    kTransferDestination,
-  };
+  using Usage = SharedMemoryUsage;
   /**
    * Inserts the barrier for a usage change.
    *
@@ -60,8 +54,6 @@ class VulkanSharedMemory : public SharedMemory {
   void RangeAccessedByGpu(u32 start, u32 length) override;
 
  private:
-  void GetUsageMasks(Usage usage, VkPipelineStageFlags& stage_mask,
-                     VkAccessFlags& access_mask) const;
   /** Stages and accesses of every usage, including writes. */
   void GetAllUsagesMasks(VkPipelineStageFlags& stage_mask, VkAccessFlags& access_mask) const;
 

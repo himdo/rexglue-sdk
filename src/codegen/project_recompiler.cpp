@@ -51,7 +51,7 @@ namespace {
 [[maybe_unused]] const bool kTagNamed = (memory::SetTagName(kCodegen, "Codegen"), true);
 
 /** Revision of the emitted code, part of the module fingerprint. */
-constexpr u32 kEmitterRevision = 9;
+constexpr u32 kEmitterRevision = 11;
 
 std::string GuestRelativePath(std::string path) {
   std::replace(path.begin(), path.end(), '/', '\\');
@@ -610,6 +610,7 @@ Result<void> ProjectRecompiler::RunTree(const ProjectRecompilerOptions& opts,
   std::vector<bool> skip(contexts.size(), false);
   std::vector<fs::path> all_inputs;
   all_inputs.insert(all_inputs.end(), hook_files.begin(), hook_files.end());
+  all_inputs.insert(all_inputs.end(), opts.extra_inputs.begin(), opts.extra_inputs.end());
 
   for (size_t i = 0; i < contexts.size(); ++i) {
     auto& entry = contexts[i];
