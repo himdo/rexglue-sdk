@@ -69,6 +69,12 @@ class VulkanSettings : public SettingOwner {
               "Force quad list conversion to triangle lists in primitive processing, even when "
               "geometry shaders are available",
               kInitOnly);
+  REX_SETTING(
+      bool, fit_render_target_height, true,
+      "With resolution scaling, give each host render target only the height that the title "
+      "uses, and make it taller, keeping its contents, when more is needed, instead of "
+      "always reaching around the whole EDRAM. Saves video memory",
+      kInitOnly);
   REX_SETTING(std::string, render_target_path, "",
               "Render target implementation path. When empty, the driver uses host framebuffers",
               Allowed("", "fbo", "fsi"), kInitOnly);

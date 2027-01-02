@@ -146,7 +146,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   u32 GetMaxRenderTargetWidth() const override { return D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION; }
   u32 GetMaxRenderTargetHeight() const override { return D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION; }
 
-  std::unique_ptr<RenderTarget> CreateRenderTarget(RenderTargetKey key) override;
+  std::unique_ptr<RenderTarget> CreateRenderTarget(RenderTargetKey key, u32 tile_rows) override;
+  bool GrowRenderTarget(RenderTarget& render_target, u32 tile_rows) override;
   u64 GetRenderTargetUseFrame() const override;
   void RenderTargetReused(RenderTarget& render_target, RenderTargetKey old_key) override;
 
@@ -228,14 +229,16 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
      *
      * @param key Selects the EDRAM base, pitch, MSAA sample count, depth or color and format.
      * @param descriptor_load_separate Descriptor for bit exact loading, if the format differs.
+     * @param tile_rows Rows of EDRAM tiles the resource has.
      */
     D3D12RenderTarget(RenderTargetKey key, ID3D12Resource* resource,
                       gpu::d3d12::D3D12CPUDescriptorPool::Descriptor&& descriptor_draw,
                       gpu::d3d12::D3D12CPUDescriptorPool::Descriptor&& descriptor_load_separate,
                       gpu::d3d12::D3D12CPUDescriptorPool::Descriptor&& descriptor_srv,
                       gpu::d3d12::D3D12CPUDescriptorPool::Descriptor&& descriptor_srv_stencil,
-                      D3D12_RESOURCE_STATES resource_state)
+                      D3D12_RESOURCE_STATES resource_state, u32 tile_rows)
         : RenderTarget(key),
+          tile_rows_(tile_rows),
           resource_(resource),
           descriptor_draw_(std::move(descriptor_draw)),
           descriptor_load_separate_(std::move(descriptor_load_separate)),
@@ -244,6 +247,21 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
           resource_state_(resource_state) {}
 
     ID3D12Resource* GetResource() const { return resource_.Get(); }
+    u32 GetTileRows() const { return tile_rows_; }
+    /** Exchanges the resource and all that describes it with a render target of the same key. */
+    void SwapStorage(D3D12RenderTarget& other) {
+      REX_ASSERT(GetKey() == other.GetKey());
+      const u64 host_memory_usage = GetHostMemoryUsage();
+      SetHostMemoryUsage(other.GetHostMemoryUsage());
+      other.SetHostMemoryUsage(host_memory_usage);
+      std::swap(tile_rows_, other.tile_rows_);
+      std::swap(resource_, other.resource_);
+      std::swap(descriptor_draw_, other.descriptor_draw_);
+      std::swap(descriptor_load_separate_, other.descriptor_load_separate_);
+      std::swap(descriptor_srv_, other.descriptor_srv_);
+      std::swap(descriptor_srv_stencil_, other.descriptor_srv_stencil_);
+      std::swap(resource_state_, other.resource_state_);
+    }
     const gpu::d3d12::D3D12CPUDescriptorPool::Descriptor& GetDescriptorDraw() const {
       return descriptor_draw_;
     }
@@ -275,6 +293,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     void SetTemporarySortIndex(u32 index) { temporary_sort_index_ = index; }
 
    private:
+    u32 tile_rows_;
     Microsoft::WRL::ComPtr<ID3D12Resource> resource_;
     gpu::d3d12::D3D12CPUDescriptorPool::Descriptor descriptor_draw_;
     gpu::d3d12::D3D12CPUDescriptorPool::Descriptor descriptor_load_separate_;
@@ -723,7 +742,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     kDump = 2,
     kRenderTarget = 3,
   };
-  void RecordInternalPipeline(InternalPipelineType type, u32 key);
+  void RecordInternalPipeline(InternalPipelineType type, u64 key);
   bool TryResolveCopyDirectly(const draw_state::ResolveRequest& resolve_info,
                               draw_state::ResolveCopyShaderIndex copy_shader,
                               bool draw_resolution_scaled);
@@ -805,6 +824,12 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
 
   /** rt_pipeline_prewarm record file, closed if not recording. */
   std::fstream internal_pipeline_storage_file_;
+
+  /**
+   * Resources replaced by taller ones (fit_render_target_height) and the submission that copied
+   * from them, kept until the GPU is done with it.
+   */
+  std::deque<std::pair<u64, std::unique_ptr<D3D12RenderTarget>>> retired_render_targets_;
 
   /** Parameter 0 is 2 root constants (red, green). */
   ID3D12RootSignature* uint32_rtv_clear_root_signature_ = nullptr;

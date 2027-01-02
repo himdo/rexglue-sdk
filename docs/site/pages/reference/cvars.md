@@ -344,6 +344,7 @@ Compatibility and debugging switches. Leave these at the default. Change one onl
 | `gpu.vulkan.force_expand_point_sprites_in_vs` | `bool` | `false` | init only | Expand point sprites in the vertex shader even when geometry shaders are available. |
 | `gpu.vulkan.force_expand_rectangle_lists_in_vs` | `bool` | `false` | init only | Expand rectangle lists in the vertex shader even when geometry shaders are available. |
 | `gpu.vulkan.force_convert_quad_lists_to_triangle_lists` | `bool` | `false` | init only | Convert quad lists to triangle lists in primitive processing even when geometry shaders are available. |
+| `gpu.vulkan.fit_render_target_height` | `bool` | `true` | init only | With resolution scaling, give each host render target only the height that the title uses, and make it taller, keeping its contents, when more is needed. Saves video memory. Only for the `fbo` path. |
 | `gpu.vulkan.render_target_path` | `string` | `""` | init only | How render targets are emulated, not a folder. `fsi` uses fragment shader interlock, and `fbo` uses framebuffer objects. When empty, the driver uses framebuffer objects. Any other value is refused. |
 | `gpu.vulkan.sparse_shared_memory` | `bool` | `true` | requires restart | Use sparse shared memory. |
 | `gpu.vulkan.shared_memory_upload_first` | `bool` | `false` | requires restart | Upload shared memory pages not yet accessed by the GPU in the current submission at its beginning, instead of interrupting the render pass. |
@@ -402,6 +403,7 @@ Compatibility and debugging switches. Leave these at the default. Change one onl
 | `gpu.d3d12.native_stencil_value_output_intel` | `bool` | `false` |  | Use native stencil value output on Intel graphics. |
 | `gpu.d3d12.render_target_path` | `string` | `""` | init only | How render targets are emulated, not a folder. `rtv` uses render target views and `rov` uses rasterizer ordered views. When empty, the driver uses rasterizer ordered views on an Intel adapter that supports them, and render target views on any other adapter. Any other value is refused. |
 | `gpu.d3d12.rt_pipeline_prewarm` | `bool` | `false` | init only | Record the render targets and the internal pipelines that the render target cache creates, and create them at the next start instead of at the first use, where they cause a hitch. |
+| `gpu.d3d12.fit_render_target_height` | `bool` | `true` | init only | Give each host render target only the height that the title uses, and make it taller, keeping its contents, when more is needed. Saves video memory, most with resolution scaling. Only for the `rtv` path. |
 | `gpu.d3d12.tiled_shared_memory` | `bool` | `true` | requires restart | Use tiled shared memory. |
 | `gpu.d3d12.debug` | `bool` | `false` | init only | Enable the Direct3D 12 and DXGI debug layer. |
 | `gpu.d3d12.break_on_error` | `bool` | `false` |  | Break into the debugger on a Direct3D 12 validation error. |

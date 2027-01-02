@@ -197,7 +197,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   u32 GetMaxRenderTargetWidth() const override;
   u32 GetMaxRenderTargetHeight() const override;
 
-  std::unique_ptr<RenderTarget> CreateRenderTarget(RenderTargetKey key) override;
+  std::unique_ptr<RenderTarget> CreateRenderTarget(RenderTargetKey key, u32 tile_rows) override;
+  bool GrowRenderTarget(RenderTarget& render_target, u32 tile_rows) override;
   u64 GetRenderTargetUseFrame() const override;
   void RenderTargetReused(RenderTarget& render_target, RenderTargetKey old_key) override;
 
@@ -312,9 +313,10 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
                        VkImage image, VkDeviceMemory memory, VkImageView view_depth_color,
                        VkImageView view_depth_stencil, VkImageView view_stencil,
                        VkImageView view_srgb, VkImageView view_color_transfer_separate,
-                       size_t descriptor_set_index_transfer_source)
+                       size_t descriptor_set_index_transfer_source, u32 tile_rows)
         : RenderTarget(key),
           render_target_cache_(render_target_cache),
+          tile_rows_(tile_rows),
           image_(image),
           memory_(memory),
           view_depth_color_(view_depth_color),
@@ -326,6 +328,28 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
     ~VulkanRenderTarget();
 
     VkImage GetImage() const { return image_; }
+    /** Rows of EDRAM tiles the image has. */
+    u32 GetTileRows() const { return tile_rows_; }
+    /** Exchanges the image and all that describes it with a render target of the same key. */
+    void SwapStorage(VulkanRenderTarget& other) {
+      REX_ASSERT(GetKey() == other.GetKey());
+      const u64 host_memory_usage = GetHostMemoryUsage();
+      SetHostMemoryUsage(other.GetHostMemoryUsage());
+      other.SetHostMemoryUsage(host_memory_usage);
+      std::swap(tile_rows_, other.tile_rows_);
+      std::swap(stencil_bits_, other.stencil_bits_);
+      std::swap(image_, other.image_);
+      std::swap(memory_, other.memory_);
+      std::swap(view_depth_color_, other.view_depth_color_);
+      std::swap(view_depth_stencil_, other.view_depth_stencil_);
+      std::swap(view_stencil_, other.view_stencil_);
+      std::swap(view_srgb_, other.view_srgb_);
+      std::swap(view_color_transfer_separate_, other.view_color_transfer_separate_);
+      std::swap(descriptor_set_index_transfer_source_, other.descriptor_set_index_transfer_source_);
+      std::swap(current_stage_mask_, other.current_stage_mask_);
+      std::swap(current_access_mask_, other.current_access_mask_);
+      std::swap(current_layout_, other.current_layout_);
+    }
 
     /** The stencil bits that can be set in a depth render target. */
     StencilBits& GetStencilBits() { return stencil_bits_; }
@@ -377,6 +401,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
    private:
     VulkanRenderTargetCache& render_target_cache_;
 
+    u32 tile_rows_;
     StencilBits stencil_bits_;
     VkImage image_;
     VkDeviceMemory memory_;
@@ -918,6 +943,12 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   std::deque<std::pair<u64, VkFramebuffer>> framebuffers_to_destroy_;
   /** Destroys the queued framebuffers whose submission is up to completed_submission. */
   void DestroyQueuedFramebuffers(u64 completed_submission);
+
+  /**
+   * Images replaced by taller ones (fit_render_target_height) and the submission that copied from
+   * them, kept until the GPU is done with it.
+   */
+  std::deque<std::pair<u64, std::unique_ptr<VulkanRenderTarget>>> retired_render_targets_;
 
   /**
    * Set 0 is the EDRAM storage buffer, set 1 is the source depth sampled image (and unused

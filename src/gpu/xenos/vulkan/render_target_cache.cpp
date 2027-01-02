@@ -994,6 +994,7 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
   }
   framebuffers_.clear();
   DestroyQueuedFramebuffers(UINT64_MAX);
+  retired_render_targets_.clear();
 
   last_update_render_pass_ = VK_NULL_HANDLE;
   for (const auto& render_pass_pair : render_passes_) {
@@ -1042,6 +1043,7 @@ void VulkanRenderTargetCache::ClearCache() {
   }
   framebuffers_.clear();
   DestroyQueuedFramebuffers(UINT64_MAX);
+  retired_render_targets_.clear();
 
   last_update_render_pass_ = VK_NULL_HANDLE;
   for (const auto& render_pass_pair : render_passes_) {
@@ -1057,6 +1059,10 @@ void VulkanRenderTargetCache::CompletedSubmissionUpdated() {
     transfer_vertex_buffer_pool_->Reclaim(command_processor_.GetCompletedSubmission());
   }
   DestroyQueuedFramebuffers(command_processor_.GetCompletedSubmission());
+  while (!retired_render_targets_.empty() &&
+         retired_render_targets_.front().first <= command_processor_.GetCompletedSubmission()) {
+    retired_render_targets_.pop_front();
+  }
 }
 
 void VulkanRenderTargetCache::DestroyQueuedFramebuffers(u64 completed_submission) {
@@ -1772,7 +1778,9 @@ bool VulkanRenderTargetCache::TryForwardClearThrough4xView(
   // Clear them.
   for (u32 i = 0; i < 2; ++i) {
     if (targets[i]) {
-      TakeOwnershipForClear(*targets[i], clear_transfers_[0]);
+      if (!TakeOwnershipForClear(*targets[i], clear_transfers_[0])) {
+        return false;
+      }
       PerformTransfersAndResolveClears(1, &targets[i]->render_target, clear_transfers_, &values[i],
                                        &targets[i]->rectangle);
       if (g_frame_dump.IsActive()) {
@@ -2258,9 +2266,69 @@ u32 VulkanRenderTargetCache::GetMaxRenderTargetHeight() const {
   return std::min(device_properties.maxFramebufferHeight, device_properties.maxImageDimension2D);
 }
 
+bool VulkanRenderTargetCache::GrowRenderTarget(RenderTarget& render_target, u32 tile_rows) {
+  auto& vulkan_rt = static_cast<VulkanRenderTarget&>(render_target);
+  const RenderTargetKey key = vulkan_rt.GetKey();
+  const u32 old_rows = vulkan_rt.GetTileRows();
+  const u32 full_rows = (GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples)
+                         << static_cast<u32>(key.msaa_samples >= xenos::MSAASamples::k2X)) /
+                        xenos::kEDRAMTileHeightSamples;
+  if (std::min(tile_rows, full_rows) <= old_rows) {
+    return true;
+  }
+  // The object stays, as pointers to it are kept in several places. The old image goes to a
+  // temporary one.
+  std::unique_ptr<RenderTarget> created = CreateRenderTarget(key, tile_rows);
+  if (!created) {
+    REXGPU_FAIL(false, "VulkanRenderTargetCache: Failed to make render target {} taller",
+                key.GetDebugName());
+  }
+  std::unique_ptr<VulkanRenderTarget> old_storage(
+      static_cast<VulkanRenderTarget*>(created.release()));
+  vulkan_rt.SwapStorage(*old_storage);
+  // The framebuffers reference the old image.
+  RenderTargetReused(vulkan_rt, key);
+  // Copies all that the old image has. The ranges can't go around the end of EDRAM.
+  const u32 length_tiles =
+      std::min(old_rows * key.GetPitchTiles(), static_cast<u32>(xenos::kEDRAMTileCount));
+  // Without this, depth would be rounded to 24 bits.
+  RenderTarget* const host_depth_source =
+      key.is_depth && IsHostDepthEncodingDifferent(key.GetDepthFormat()) ? old_storage.get()
+                                                                         : nullptr;
+  const u32 end_tiles = key.base_tiles + length_tiles;
+  std::vector<Transfer> transfers;
+  transfers.emplace_back(key.base_tiles,
+                         std::min(end_tiles, static_cast<u32>(xenos::kEDRAMTileCount)),
+                         old_storage.get(), host_depth_source);
+  if (end_tiles > xenos::kEDRAMTileCount) {
+    transfers.emplace_back(0, end_tiles - xenos::kEDRAMTileCount, old_storage.get(),
+                           host_depth_source);
+  }
+  RenderTarget* const dest = &vulkan_rt;
+  PerformTransfersAndResolveClears(1, &dest, &transfers);
+  retired_render_targets_.emplace_back(command_processor_.GetCurrentSubmission(),
+                                       std::move(old_storage));
+  return true;
+}
+
 std::unique_ptr<RenderTargetCache::RenderTarget> VulkanRenderTargetCache::CreateRenderTarget(
-    RenderTargetKey key) {
+    RenderTargetKey key, u32 tile_rows) {
   REX_PROFILE_SCOPE("gpu");
+  const u32 tile_height = xenos::kEDRAMTileHeightSamples >>
+                          static_cast<u32>(key.msaa_samples >= xenos::MSAASamples::k2X);
+  const u32 full_rows =
+      GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples) / tile_height;
+  // Not without scaling: merged tiles (edram_merge_tiles) are drawn below the rows known here.
+  if (IsDrawResolutionScaled() &&
+      command_processor_.GetVulkanSettings().fit_render_target_height.Get() &&
+      tile_rows < full_rows) {
+    // In steps, so that slightly different heights don't each need a new image.
+    constexpr u32 kRowStep = 4;
+    tile_rows =
+        std::min((std::max(tile_rows, u32{1}) + (kRowStep - 1)) / kRowStep * kRowStep, full_rows);
+  } else {
+    tile_rows = full_rows;
+  }
   const gpu::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
   const VkDevice device = vulkan_device->GetDevice();
@@ -2271,8 +2339,7 @@ std::unique_ptr<RenderTargetCache::RenderTarget> VulkanRenderTargetCache::Create
   image_create_info.flags = 0;
   image_create_info.imageType = VK_IMAGE_TYPE_2D;
   image_create_info.extent.width = key.GetWidth() * GetDrawResolutionScaleX();
-  image_create_info.extent.height =
-      GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples) * GetDrawResolutionScaleY();
+  image_create_info.extent.height = tile_rows * tile_height * GetDrawResolutionScaleY();
   image_create_info.extent.depth = 1;
   image_create_info.mipLevels = 1;
   image_create_info.arrayLayers = 1;
@@ -2478,7 +2545,7 @@ std::unique_ptr<RenderTargetCache::RenderTarget> VulkanRenderTargetCache::Create
 
   auto render_target = std::make_unique<VulkanRenderTarget>(
       key, *this, image, memory, view_depth_color, view_depth_stencil, view_stencil, view_srgb,
-      view_color_transfer_separate, descriptor_set_index_transfer_source);
+      view_color_transfer_separate, descriptor_set_index_transfer_source, tile_rows);
   render_target->SetHostMemoryUsage(memory_size);
   return render_target;
 }
@@ -2659,6 +2726,7 @@ VulkanRenderTargetCache::GetHostRenderTargetsFramebuffer(
 
   VkImageView attachments[1 + xenos::kMaxColorRenderTargets];
   u32 attachment_count = 0;
+  u32 tile_rows = xenos::kEDRAMTileCount;
   u32 depth_and_color_rts_remaining = render_pass_key.depth_and_color_used;
   u32 rt_index;
   while (rex::bit_scan_forward(depth_and_color_rts_remaining, &rt_index)) {
@@ -2673,6 +2741,7 @@ VulkanRenderTargetCache::GetHostRenderTargetsFramebuffer(
       attachment = vulkan_rt.GetViewDepthStencil();
     }
     attachments[attachment_count++] = attachment;
+    tile_rows = std::min(tile_rows, vulkan_rt.GetTileRows());
   }
 
   VkFramebufferCreateInfo framebuffer_create_info;
@@ -2687,6 +2756,10 @@ VulkanRenderTargetCache::GetHostRenderTargetsFramebuffer(
     host_extent.width =
         RenderTargetKey::GetWidth(pitch_tiles_at_32bpp, render_pass_key.msaa_samples);
     host_extent.height = GetRenderTargetHeight(pitch_tiles_at_32bpp, render_pass_key.msaa_samples);
+    const u32 tile_height =
+        xenos::kEDRAMTileHeightSamples >>
+        static_cast<u32>(render_pass_key.msaa_samples >= xenos::MSAASamples::k2X);
+    host_extent.height = std::min(host_extent.height, tile_rows * tile_height);
   } else {
     REX_ASSERT(render_pass_key.depth_and_color_used == 0);
     // Needed for occlusion queries.

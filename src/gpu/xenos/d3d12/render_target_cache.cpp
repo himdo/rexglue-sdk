@@ -946,6 +946,17 @@ void D3D12RenderTargetCache::InitializeInternalPipelineStorage(
   std::sort(records.begin(), records.end());
   records.erase(std::unique(records.begin(), records.end()), records.end());
 
+  // The upper 32 bits of the key of a render target are the rows of EDRAM tiles it had. One that
+  // grew was recorded with each height, and only the largest is needed.
+  const bool fit_height = command_processor_.GetD3D12Settings().fit_render_target_height.Get();
+  std::unordered_map<u32, u32> render_target_rows;
+  for (const InternalPipelineRecord& stored : records) {
+    if (static_cast<InternalPipelineType>(stored.type) == InternalPipelineType::kRenderTarget) {
+      u32& rows = render_target_rows[static_cast<u32>(stored.key)];
+      rows = std::max(rows, static_cast<u32>(stored.key >> 32));
+    }
+  }
+
   // The file is kept for recording only after this, so what is created here is not recorded again.
   u32 pipelines_created = 0;
   u32 render_targets_created = 0;
@@ -969,7 +980,13 @@ void D3D12RenderTargetCache::InitializeInternalPipelineStorage(
       case InternalPipelineType::kRenderTarget: {
         RenderTargetKey key;
         key.key = static_cast<u32>(stored.key);
-        if (!key.IsEmpty() && key.pitch_tiles_at_32bpp && GetOrCreateRenderTarget(key)) {
+        const u32 rows = render_target_rows[key.key];
+        if (static_cast<u32>(stored.key >> 32) != rows || (fit_height && !rows)) {
+          // Recorded with more rows too, or by a version that didn't record them.
+          break;
+        }
+        if (!key.IsEmpty() && key.pitch_tiles_at_32bpp &&
+            GetOrCreateRenderTarget(key, fit_height ? rows : UINT32_MAX)) {
           ++render_targets_created;
         }
       } break;
@@ -986,7 +1003,7 @@ void D3D12RenderTargetCache::InitializeInternalPipelineStorage(
   internal_pipeline_storage_file_ = std::move(file);
 }
 
-void D3D12RenderTargetCache::RecordInternalPipeline(InternalPipelineType type, u32 key) {
+void D3D12RenderTargetCache::RecordInternalPipeline(InternalPipelineType type, u64 key) {
   if (!internal_pipeline_storage_file_.is_open()) {
     return;
   }
@@ -998,6 +1015,8 @@ void D3D12RenderTargetCache::RecordInternalPipeline(InternalPipelineType type, u
 
 void D3D12RenderTargetCache::Shutdown(bool from_destructor) {
   internal_pipeline_storage_file_.close();
+
+  retired_render_targets_.clear();
 
   hdr_frontbuffer_.Reset();
   hdr_frontbuffers_retired_.clear();
@@ -1090,6 +1109,10 @@ void D3D12RenderTargetCache::CompletedSubmissionUpdated() {
   if (transfer_vertex_buffer_pool_) {
     transfer_vertex_buffer_pool_->Reclaim(command_processor_.GetCompletedSubmission());
   }
+  while (!retired_render_targets_.empty() &&
+         retired_render_targets_.front().first <= command_processor_.GetCompletedSubmission()) {
+    retired_render_targets_.pop_front();
+  }
 }
 
 void D3D12RenderTargetCache::BeginSubmission() {
@@ -1137,7 +1160,10 @@ bool D3D12RenderTargetCache::TryForwardClearThrough4xView(const fable2::ClearThr
   // Clear them.
   for (u32 i = 0; i < 2; ++i) {
     if (targets[i]) {
-      TakeOwnershipForClear(*targets[i], clear_transfers_[0]);
+      if (!TakeOwnershipForClear(*targets[i], clear_transfers_[0])) {
+        // Drawn instead, which clears the same again if one of the two is done.
+        return false;
+      }
       PerformTransfersAndResolveClears(1, &targets[i]->render_target, clear_transfers_, &values[i],
                                        &targets[i]->rectangle);
       if (g_frame_dump.IsActive()) {
@@ -1918,8 +1944,52 @@ DXGI_FORMAT D3D12RenderTargetCache::GetDepthSRVStencilDXGIFormat(
   }
 }
 
+bool D3D12RenderTargetCache::GrowRenderTarget(RenderTarget& render_target, u32 tile_rows) {
+  auto& d3d12_rt = static_cast<D3D12RenderTarget&>(render_target);
+  const RenderTargetKey key = d3d12_rt.GetKey();
+  const u32 old_rows = d3d12_rt.GetTileRows();
+  const u32 full_rows = (GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples)
+                         << static_cast<u32>(key.msaa_samples >= xenos::MSAASamples::k2X)) /
+                        xenos::kEDRAMTileHeightSamples;
+  if (std::min(tile_rows, full_rows) <= old_rows) {
+    return true;
+  }
+  // The object stays, as pointers to it are kept in several places. The old resource goes to a
+  // temporary one.
+  std::unique_ptr<RenderTarget> created = CreateRenderTarget(key, tile_rows);
+  if (!created) {
+    REXGPU_FAIL(false, "D3D12RenderTargetCache: Failed to make render target {} taller",
+                key.GetDebugName());
+  }
+  std::unique_ptr<D3D12RenderTarget> old_storage(
+      static_cast<D3D12RenderTarget*>(created.release()));
+  d3d12_rt.SwapStorage(*old_storage);
+  InvalidateCommandListRenderTargets();
+  // Copies all that the old resource has. The ranges can't go around the end of EDRAM.
+  const u32 length_tiles =
+      std::min(old_rows * key.GetPitchTiles(), static_cast<u32>(xenos::kEDRAMTileCount));
+  // Without this, depth would be rounded to 24 bits.
+  RenderTarget* const host_depth_source =
+      key.is_depth && IsHostDepthEncodingDifferent(key.GetDepthFormat()) ? old_storage.get()
+                                                                         : nullptr;
+  const u32 end_tiles = key.base_tiles + length_tiles;
+  std::vector<Transfer> transfers;
+  transfers.emplace_back(key.base_tiles,
+                         std::min(end_tiles, static_cast<u32>(xenos::kEDRAMTileCount)),
+                         old_storage.get(), host_depth_source);
+  if (end_tiles > xenos::kEDRAMTileCount) {
+    transfers.emplace_back(0, end_tiles - xenos::kEDRAMTileCount, old_storage.get(),
+                           host_depth_source);
+  }
+  RenderTarget* const dest = &d3d12_rt;
+  PerformTransfersAndResolveClears(1, &dest, &transfers);
+  retired_render_targets_.emplace_back(command_processor_.GetCurrentSubmission(),
+                                       std::move(old_storage));
+  return true;
+}
+
 std::unique_ptr<RenderTargetCache::RenderTarget> D3D12RenderTargetCache::CreateRenderTarget(
-    RenderTargetKey key) {
+    RenderTargetKey key, u32 tile_rows) {
   REX_PROFILE_SCOPE("gpu");
   ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
 
@@ -1927,8 +1997,20 @@ std::unique_ptr<RenderTargetCache::RenderTarget> D3D12RenderTargetCache::CreateR
   resource_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
   resource_desc.Alignment = 0;
   resource_desc.Width = u64{key.GetWidth()} * GetDrawResolutionScaleX();
-  resource_desc.Height =
-      GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples) * GetDrawResolutionScaleY();
+  const u32 tile_height = xenos::kEDRAMTileHeightSamples >>
+                          static_cast<u32>(key.msaa_samples >= xenos::MSAASamples::k2X);
+  const u32 full_rows =
+      GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples) / tile_height;
+  if (command_processor_.GetD3D12Settings().fit_render_target_height.Get() &&
+      tile_rows < full_rows) {
+    // In steps, so that slightly different heights don't each need a new resource.
+    constexpr u32 kRowStep = 4;
+    tile_rows =
+        std::min((std::max(tile_rows, u32{1}) + (kRowStep - 1)) / kRowStep * kRowStep, full_rows);
+  } else {
+    tile_rows = full_rows;
+  }
+  resource_desc.Height = tile_rows * tile_height * GetDrawResolutionScaleY();
   resource_desc.DepthOrArraySize = 1;
   resource_desc.MipLevels = 1;
   if (key.is_depth) {
@@ -2054,10 +2136,11 @@ std::unique_ptr<RenderTargetCache::RenderTarget> D3D12RenderTargetCache::CreateR
   }
   device->CreateShaderResourceView(resource.Get(), &srv_desc, descriptor_srv.GetHandle());
 
-  RecordInternalPipeline(InternalPipelineType::kRenderTarget, key.key);
+  RecordInternalPipeline(InternalPipelineType::kRenderTarget,
+                         key.key | (static_cast<u64>(tile_rows) << 32));
   auto render_target = std::make_unique<D3D12RenderTarget>(
       key, resource.Get(), std::move(descriptor_draw), std::move(descriptor_load_separate),
-      std::move(descriptor_srv), std::move(descriptor_srv_stencil), resource_state);
+      std::move(descriptor_srv), std::move(descriptor_srv_stencil), resource_state, tile_rows);
   render_target->SetHostMemoryUsage(
       device->GetResourceAllocationInfo(0, 1, &resource_desc).SizeInBytes);
   return render_target;
