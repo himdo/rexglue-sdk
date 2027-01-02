@@ -451,16 +451,34 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     }
   }
 
+  // The estimate may run the vertex shader on the CPU.
+  u32 height_used = 0;
+  if (is_rasterization_done) {
+    height_used =
+        std::min(GetRenderTargetHeight(pitch_tiles_at_32bpp, msaa_samples),
+                 draw_extent_estimator_.EstimateMaxY(
+                     interlock_barrier_only
+                         ? settings_.execute_unclipped_draw_vs_on_cpu_for_psi_render_backend.Get()
+                         : true,
+                     vertex_shader));
+  }
+  const u32 tile_rows_used =
+      ((height_used << static_cast<u32>(msaa_samples >= xenos::MSAASamples::k2X)) +
+       (xenos::kEDRAMTileHeightSamples - 1)) /
+      xenos::kEDRAMTileHeightSamples;
+
   if (!depth_and_color_rts_used_bits) {
     std::ranges::fill(last_update_used_render_targets_, nullptr);
     if (are_accumulated_render_targets_valid_) {
-      for (const RenderTarget* render_target : last_update_accumulated_render_targets_) {
+      for (RenderTarget* render_target : last_update_accumulated_render_targets_) {
         if (!render_target) {
           continue;
         }
         RenderTargetKey rt_key = render_target->GetKey();
+        // It stays bound, so it must reach as far down as this draw.
         if (rt_key.pitch_tiles_at_32bpp != pitch_tiles_at_32bpp ||
-            rt_key.msaa_samples != msaa_samples) {
+            rt_key.msaa_samples != msaa_samples ||
+            !EnsureRenderTargetRows(*render_target, tile_rows_used)) {
           are_accumulated_render_targets_valid_ = false;
           break;
         }
@@ -471,14 +489,6 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     }
     return true;
   }
-
-  u32 height_used =
-      std::min(GetRenderTargetHeight(pitch_tiles_at_32bpp, msaa_samples),
-               draw_extent_estimator_.EstimateMaxY(
-                   interlock_barrier_only
-                       ? settings_.execute_unclipped_draw_vs_on_cpu_for_psi_render_backend.Get()
-                       : true,
-                   vertex_shader));
 
   std::pair<u32, u32> edram_bases_sorted[1 + xenos::kMaxColorRenderTargets];
   u32 edram_bases_sorted_count = 0;
@@ -508,10 +518,6 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   RenderTargetKey rt_keys[1 + xenos::kMaxColorRenderTargets];
   RenderTarget* rts[1 + xenos::kMaxColorRenderTargets];
   u32 rt_lengths_tiles[1 + xenos::kMaxColorRenderTargets];
-  const u32 tile_rows_used =
-      ((height_used << static_cast<u32>(msaa_samples >= xenos::MSAASamples::k2X)) +
-       (xenos::kEDRAMTileHeightSamples - 1)) /
-      xenos::kEDRAMTileHeightSamples;
   u32 length_used_tiles_at_32bpp = tile_rows_used * pitch_tiles_at_32bpp;
   for (u32 i = 0; i < edram_bases_sorted_count; ++i) {
     const std::pair<u32, u32>& rt_base_index = edram_bases_sorted[i];
@@ -598,7 +604,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     for (u32 i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
       RenderTarget* current_rt =
           (depth_and_color_rts_used_bits & (static_cast<u32>(1) << i)) ? rts[i] : nullptr;
-      const RenderTarget* accumulated_rt = last_update_accumulated_render_targets_[i];
+      RenderTarget* accumulated_rt = last_update_accumulated_render_targets_[i];
       if (!accumulated_rt) {
         if (current_rt) {
           are_accumulated_render_targets_valid_ = false;
@@ -614,8 +620,10 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
         }
       } else {
         RenderTargetKey accumulated_rt_key = accumulated_rt->GetKey();
+        // It stays bound, so it must reach as far down as this draw.
         if (accumulated_rt_key.pitch_tiles_at_32bpp != pitch_tiles_at_32bpp ||
-            accumulated_rt_key.msaa_samples != msaa_samples) {
+            accumulated_rt_key.msaa_samples != msaa_samples ||
+            !EnsureRenderTargetRows(*accumulated_rt, tile_rows_used)) {
           are_accumulated_render_targets_valid_ = false;
           break;
         }

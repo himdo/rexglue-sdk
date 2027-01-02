@@ -453,6 +453,26 @@ REX_TEST_CASE("A render target is as tall as the title uses, and grows when more
   CHECK(cache.tile_rows == 47);
 }
 
+REX_TEST_CASE("A render target that stays bound grows with draws that don't use it",
+              "[gpu][render_target]") {
+  CacheFixture fixture;
+  TestRenderTargetCache& cache = fixture.cache;
+  SetColor(*fixture.regs, 0, 100, ColorRenderTargetFormat::k_8_8_8_8);
+  SetColor(*fixture.regs, 1, 1000, ColorRenderTargetFormat::k_8_8_8_8);
+  REQUIRE(fixture.Draw(250, 0xFF));
+  CHECK(cache.created == 2);
+
+  // Only the first one is drawn to.
+  REQUIRE(fixture.Draw(720, 0xF));
+  CHECK(cache.grown == 2);
+  CHECK(cache.tile_rows == 45);
+
+  // Neither is.
+  REQUIRE(fixture.Draw(736, 0));
+  CHECK(cache.grown == 4);
+  CHECK(cache.tile_rows == 46);
+}
+
 REX_TEST_CASE("A resolve source is the one render target that owns all of it",
               "[gpu][render_target]") {
   CacheFixture fixture;
