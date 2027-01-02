@@ -119,7 +119,7 @@ class IOpenedFile {
   /**
    * Writes from guest memory and notifies the IO completion ports of the file.
    *
-   * @param byte_offset The file offset, or -1 or -2 to write at the current position.
+   * @param byte_offset The file offset, -1 for the end of the file or -2 for the current position.
    * @param out_bytes_written Receives the bytes written, may be null.
    * @param apc_context The context reported to the completion ports.
    */
@@ -195,7 +195,8 @@ struct FileObject : IOpenedFile {
    * @param byte_offset The file offset, or -1 or -2 to read at the current position.
    * @param out_bytes_read Receives the bytes read, may be null.
    * @param apc_context The context reported to the completion ports.
-   * @return The status of the first failed read, otherwise X_STATUS_SUCCESS.
+   * @return The status of the first failed read, otherwise X_STATUS_SUCCESS. The end of the file is
+   *         a failure only when nothing was read before it.
    */
   REX_KERNEL_API X_STATUS ReadScatter(TitleRuntime& runtime, u32 segments_address, u32 length,
                                       u64 byte_offset, u32* out_bytes_read, u32 apc_context);
@@ -221,7 +222,7 @@ struct FileObject : IOpenedFile {
   /**
    * Writes from guest memory and notifies the IO completion ports of the file.
    *
-   * @param byte_offset The file offset, or -1 or -2 to write at the current position.
+   * @param byte_offset The file offset, -1 for the end of the file or -2 for the current position.
    * @param out_bytes_written Receives the bytes written, may be null.
    * @param apc_context The context reported to the completion ports.
    */

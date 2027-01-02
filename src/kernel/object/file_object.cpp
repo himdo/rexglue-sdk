@@ -32,8 +32,8 @@ namespace rex::kernel {
 namespace {
 
 /**
- * The offset a transfer starts at. An absent offset (-1) and FILE_USE_FILE_POINTER_POSITION (-2)
- * stand for the current position, zero is the first byte.
+ * The offset a transfer starts at. An absent offset of a read (-1) and
+ * FILE_USE_FILE_POINTER_POSITION (-2) stand for the current position, zero is the first byte.
  */
 constexpr u64 ResolveOffset(u64 requested, u64 position) {
   return requested >= ~u64{1} ? position : requested;
@@ -233,6 +233,9 @@ X_STATUS FileObject::ReadScatter(TitleRuntime& runtime, u32 segments_address, u3
                           apc_context, false);
 
     if (result != X_STATUS_SUCCESS) {
+      if (result == X_STATUS_END_OF_FILE && read_total) {
+        result = X_STATUS_SUCCESS;
+      }
       break;
     }
 
@@ -259,7 +262,13 @@ X_STATUS FileObject::ReadScatter(TitleRuntime& runtime, u32 segments_address, u3
 X_STATUS FileObject::Write(TitleRuntime& runtime, u32 buffer_address, u32 buffer_length,
                            u64 byte_offset, u32* out_bytes_written, u32 apc_context) {
   std::lock_guard<std::mutex> lock(file_lock);
-  byte_offset = ResolveOffset(byte_offset, position_);
+  // FILE_WRITE_TO_END_OF_FILE, which only writes have.
+  if (byte_offset == ~u64{0}) {
+    file->Refresh();
+    byte_offset = file->GetInfo().size;
+  } else {
+    byte_offset = ResolveOffset(byte_offset, position_);
+  }
 
   size_t bytes_written = 0;
   X_STATUS result = X_STATUS_SUCCESS;

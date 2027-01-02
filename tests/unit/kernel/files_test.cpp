@@ -1709,6 +1709,63 @@ REX_TEST_CASE("files: a transfer starts at its offset and leaves the position at
   });
 }
 
+REX_TEST_CASE("files: a write with offset -1 goes to the end of the file", "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "w.bin", 8); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle = OpenScratch(c, "scratch:\\w.bin", 0x20);
+    REQUIRE(handle != 0);
+    auto file = c.GetRuntime().GetObjectTable().Get<rex::kernel::FileObject>(handle);
+    REQUIRE(file);
+    const u32 buffer = c.Alloc(4);
+    CHECK(WriteAt(c, handle, FillBytes(c, 4, 0x10), 4, ~u64{0}) == 0);
+    CHECK(file->GetPosition() == 12);
+    file->SetPosition(4);
+    CHECK(WriteAt(c, handle, FillBytes(c, 4, 0x20), 4, ~u64{0}) == 0);
+    CHECK(file->GetPosition() == 16);
+
+    // Without an overlapped block, the title's WriteFile writes at the position.
+    file->SetPosition(4);
+    CHECK(c.XAM("WriteFile", {handle, FillBytes(c, 4, 0x30), 4, 0, 0}) == 1);
+    CHECK(file->GetPosition() == 8);
+
+    const u32 expected[] = {0x78787878, 0x30313233, 0x10111213, 0x20212223};
+    for (u32 i = 0; i < 4; ++i) {
+      CHECK(ReadAt(c, handle, buffer, 4, i * 4) == 0);
+      CHECK(c.Load32(buffer) == expected[i]);
+    }
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: a scatter read that reaches past the end of the file returns what it read",
+              "[kernel][files]") {
+  constexpr u32 kPage = 4096;
+  KernelFixture fixture(
+      [](const std::filesystem::path& root) { WriteScratch(root, "p.bin", kPage + 100); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle = OpenScratch(c, "scratch:\\p.bin", 0x20);
+    REQUIRE(handle != 0);
+    const u32 segments = c.Alloc(12);
+    for (u32 i = 0; i < 3; ++i) {
+      c.Store32(segments + i * 4, c.Alloc(kPage));
+    }
+    u32 block = PrefilledBlock(c);
+    CHECK(c.Kernel("NtReadFileScatter",
+                   {handle, 0, 0, 0, block, segments, 3 * kPage, c.AllocQuad(0)}) == 0);
+    CHECK(c.Load32(block) == 0);
+    CHECK(c.Load32(block + 4) == kPage + 100);
+
+    block = PrefilledBlock(c);
+    CHECK(c.Kernel("NtReadFileScatter",
+                   {handle, 0, 0, 0, block, segments, kPage, c.AllocQuad(2 * kPage)}) ==
+          rex::kernel::X_STATUS_END_OF_FILE);
+    CHECK(c.Load32(block) == kPrefill);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
 REX_TEST_CASE("files: a scatter read starts at its offset and leaves the position at its end",
               "[kernel][files]") {
   KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "g.bin", 0); });

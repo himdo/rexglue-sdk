@@ -146,7 +146,7 @@ REX_XAM_SHIM_FN(WriteFile, u32, u32 hFile, MappedVoid lpBuffer, u32 nNumberOfByt
     return 0;
   }
 
-  u64 offset = static_cast<u64>(-1);
+  u64 offset = static_cast<u64>(-2);
   if (lpOverlapped) {
     auto* ov = lpOverlapped.AsArray<u32>();
     offset = (static_cast<u64>(static_cast<u32>(ov[3])) << 32) | static_cast<u32>(ov[2]);

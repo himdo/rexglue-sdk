@@ -435,7 +435,7 @@ u32 NtWriteFile_entry(u32 file_handle, u32 event_handle, u32 apc_routine, Mapped
   if (XSUCCEEDED(result)) {
     u32 bytes_written = 0;
     result = file->Write(kernel::GetCurrent(), buffer.GetGuestAddress(), buffer_length,
-                         byte_offset_ptr ? static_cast<u64>(*byte_offset_ptr) : -1, &bytes_written,
+                         byte_offset_ptr ? static_cast<u64>(*byte_offset_ptr) : -2, &bytes_written,
                          apc_context.GetGuestAddress());
     pending = CompletesPending(*file, result);
 
