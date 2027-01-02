@@ -391,9 +391,9 @@ void TextureCache::GetDirectResolveLevels(const Texture& texture,
                                           std::vector<std::pair<u32, u32>>& levels_out) const {
   levels_out.clear();
   const TextureKey& key = texture.GetKey();
-  if (IsDrawResolutionScaled() || key.dimension != xenos::DataDimension::k2DOrStacked ||
-      key.depth_or_array_size_minus_1 || key.signed_separate || key.scaled_resolve || !key.tiled ||
-      !IsDirectResolveFormat(key.format)) {
+  if ((key.scaled_resolve != 0) != IsDrawResolutionScaled() ||
+      key.dimension != xenos::DataDimension::k2DOrStacked || key.depth_or_array_size_minus_1 ||
+      key.signed_separate || !key.tiled || !IsDirectResolveFormat(key.format)) {
     return;
   }
   const xenos::GuestTextureLayout& layout = texture.GetGuestLayout();
@@ -440,7 +440,7 @@ void TextureCache::RemoveDirectResolveCandidate(const Texture& texture) {
 bool TextureCache::PrepareDirectResolve(const draw_state::ResolveRequest& resolve_info, u32 width,
                                         u32 height) {
   direct_resolve_targets_.clear();
-  if (IsDrawResolutionScaled() || !width || !height) {
+  if (!width || !height) {
     return false;
   }
   const xenos::reg::RB_COPY_DEST_INFO dest_info = resolve_info.copy_dest_info;
@@ -537,27 +537,46 @@ bool TextureCache::PrepareDirectResolve(const draw_state::ResolveRequest& resolv
   return !direct_resolve_targets_.empty();
 }
 
-bool TextureCache::AreDirectResolveTargetsOnlyDependents(
+TextureCache::DirectResolveDependents TextureCache::GetOtherDirectResolveDependents(
     const draw_state::ResolveRequest& resolve_info) {
   // Anything else holding data loaded from this memory needs the memory
   // written (which makes it reload).
-  bool only_dependents =
-      GetTexturesWatchingRange(resolve_info.copy_dest_extent_start,
-                               resolve_info.copy_dest_extent_length, direct_resolve_watchers_);
-  for (const std::pair<Texture*, bool>& watcher : direct_resolve_watchers_) {
-    bool is_target = false;
-    for (const DirectResolveTarget& target : direct_resolve_targets_) {
-      is_target |= target.texture == watcher.first;
-    }
-    only_dependents &= is_target;
+  if (!GetTexturesWatchingRange(resolve_info.copy_dest_extent_start,
+                                resolve_info.copy_dest_extent_length, direct_resolve_watchers_)) {
+    return DirectResolveDependents::kRelated;
   }
-  return only_dependents;
+  const u32 dest_page = (resolve_info.copy_dest_base & 0x1FFFFFFF) >> 12;
+  const auto dest_format =
+      static_cast<xenos::TextureFormat>(resolve_info.copy_dest_info.copy_dest_format);
+  auto dependents = DirectResolveDependents::kNone;
+  for (const auto& [texture, is_mip] : direct_resolve_watchers_) {
+    const auto is_texture = [watcher = texture](const DirectResolveTarget& target) {
+      return target.texture == watcher;
+    };
+    if (std::ranges::any_of(direct_resolve_targets_, is_texture)) {
+      continue;
+    }
+    const TextureKey& key = texture->GetKey();
+    if (is_mip || key.base_page == dest_page ||
+        (key.format == dest_format &&
+         key.pitch == resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32)) {
+      return DirectResolveDependents::kRelated;
+    }
+    dependents = DirectResolveDependents::kUnrelated;
+  }
+  return dependents;
 }
 
 void TextureCache::FinishDirectResolve(const draw_state::ResolveRequest& resolve_info,
                                        bool is_memory_written) {
   SharedMemory& shared_memory = GetSharedMemory();
   if (!is_memory_written) {
+    if (IsDrawResolutionScaled()) {
+      // Writing the memory is also what marks it as holding a scaled picture. Without that, the
+      // textures would be looked up as unscaled ones.
+      MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
+                          resolve_info.copy_dest_extent_length);
+    }
     shared_memory.InvalidateWatchesInRange(resolve_info.copy_dest_extent_start,
                                            resolve_info.copy_dest_extent_length);
   }

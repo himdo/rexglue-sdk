@@ -125,11 +125,12 @@ class XenosSettings : public SettingOwner {
               "pixels would arrive scrambled, so a game can only be reusing the memory, not the "
               "picture. Each render target then keeps its own previous contents instead. Copies "
               "to and from 4x multisampled views, which Direct3D 9 uses for clearing, are kept");
-  REX_SETTING(bool, edram_forward_4x_clears, false,
-              "Apply Direct3D 9 clears, which Fable II draws through a 4x multisampled view of "
-              "the surface's EDRAM memory, straight to the host render target that holds that "
-              "memory, instead of drawing them to a render target for the view and copying the "
-              "result back (about 75 copies per frame). Not used with resolution scaling");
+  REX_SETTING(
+      bool, edram_forward_4x_clears, false,
+      "Apply Direct3D 9 clears, which Fable II draws through a 4x multisampled view of "
+      "the surface's EDRAM memory, straight to the host render target that holds that "
+      "memory, instead of drawing them to a render target for the view and copying the "
+      "result back (about 75 copies per frame). On Vulkan, not used with resolution scaling");
   REX_SETTING(bool, edram_merge_tiles, false,
               "When the game renders the frame in two tiles (the same draws twice, the second "
               "time with a window offset, because the frame doesn't fit EDRAM), rasterize the "
@@ -275,18 +276,21 @@ class XenosSettings : public SettingOwner {
               "textures that hold the resolved picture, instead of reloading those textures from "
               "guest memory: 0 = off, 1 = single-sampled render targets only, 2 = also averaged "
               "multisampled 8888 ones (may differ from the normal path by one rounding step). "
-              "Not used with resolution scaling",
+              "On Vulkan, not used with resolution scaling",
               Range{0, 2}, kRequiresRestart);
   REX_SETTING(bool, resolve_direct_mip_chains, false,
               "With resolve_direct_to_texture, also write resolves directly into the mip levels "
               "of textures that have several (Fable II renders a 256x256 texture with three "
               "smaller levels for each character in view, every frame)");
-  REX_SETTING(i32, resolve_direct_skip_memory, 0,
-              "With resolve_direct_to_texture, whether a resolve written directly to textures is "
-              "still copied to guest memory: 0 = always, 1 = not when no other texture currently "
-              "holds data from that memory, 2 = never (other textures made from that memory in "
-              "another format become outdated, and would reload what the memory held before)",
-              Range{0, 2});
+  REX_SETTING(
+      i32, resolve_direct_skip_memory, 0,
+      "With resolve_direct_to_texture, whether a resolve written directly to textures is "
+      "still copied to guest memory: 0 = always, 1 = not when no other texture currently "
+      "holds data from that memory, 2 = never (other textures made from that memory in "
+      "another format become outdated, and would reload what the memory held before), 3 = like "
+      "1, but also not when those other textures start at another address and have another "
+      "format or pitch, left from an earlier use of the memory (on Vulkan, the same as 1)",
+      Range{0, 3});
   REX_SETTING(bool, resolve_direct_hdr_depth, false,
               "With resolve_direct_to_texture, also resolve 2:10:10:10 float color (Fable II's "
               "HDR scene, both tiles) and float24 depth straight into the textures made of the "

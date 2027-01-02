@@ -105,7 +105,22 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
    * memory, so the copy to memory may be skipped. Walks the watches of the destination under the
    * memory watch lock.
    */
-  bool AreDirectResolveTargetsOnlyDependents(const draw_state::ResolveRequest& resolve_info);
+  bool AreDirectResolveTargetsOnlyDependents(const draw_state::ResolveRequest& resolve_info) {
+    return GetOtherDirectResolveDependents(resolve_info) == DirectResolveDependents::kNone;
+  }
+  /** What else than the prepared textures holds data loaded from the destination memory. */
+  enum class DirectResolveDependents : u8 {
+    kNone,
+    /**
+     * Only base levels that start at another address and have another format or pitch. They are
+     * left from an earlier use of the memory, and couldn't show what the resolve writes there.
+     */
+    kUnrelated,
+    kRelated,
+  };
+  /** Walks the watches of the destination under the memory watch lock. */
+  DirectResolveDependents GetOtherDirectResolveDependents(
+      const draw_state::ResolveRequest& resolve_info);
   size_t GetDirectResolveTargetCount() const { return direct_resolve_targets_.size(); }
 
   static u32 GuestToHostSwizzle(u32 guest_swizzle, u32 host_format_swizzle);

@@ -197,7 +197,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   u32 GetMaxRenderTargetWidth() const override;
   u32 GetMaxRenderTargetHeight() const override;
 
-  std::unique_ptr<RenderTarget> CreateRenderTarget(RenderTargetKey key) override;
+  std::unique_ptr<RenderTarget> CreateRenderTarget(RenderTargetKey key, u32 tile_rows) override;
   u64 GetRenderTargetUseFrame() const override;
   void RenderTargetReused(RenderTarget& render_target, RenderTargetKey old_key) override;
 

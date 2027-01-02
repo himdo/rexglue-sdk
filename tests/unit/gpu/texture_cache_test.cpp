@@ -475,6 +475,36 @@ REX_TEST_CASE_METHOD(DirectResolveFixture, "Another texture of the memory is loa
   CHECK(cache.loads == 3);
 }
 
+REX_TEST_CASE_METHOD(DirectResolveFixture,
+                     "Textures left from an earlier use of the memory are told from related ones",
+                     "[gpu][texture_cache]") {
+  using Dependents = TestTextureCache::DirectResolveDependents;
+  const auto resolve = Resolve(address, 64);
+  REQUIRE(cache.PrepareDirectResolve(resolve, 64, 64));
+  CHECK(cache.GetOtherDirectResolveDependents(resolve) == Dependents::kNone);
+
+  rex::xenos::TextureFetch fetch = MakeTextureFetch2D(address + 0x1000, 32, 32);
+  auto expected = Dependents::kUnrelated;
+  SECTION("another address and pitch") {
+    fetch.pitch = 4;
+  }
+  SECTION("another address, the same format and pitch") {
+    fetch.pitch = 2;
+    expected = Dependents::kRelated;
+  }
+  SECTION("the same address, another pitch") {
+    fetch = MakeTextureFetch2D(address, 32, 32);
+    fetch.pitch = 4;
+    expected = Dependents::kRelated;
+  }
+  SetTextureFetch(registers, 1, fetch);
+  cache.TextureFetchConstantWritten(1);
+  cache.RequestTextures(3);
+  REQUIRE(cache.loads == 2);
+  CHECK(cache.GetOtherDirectResolveDependents(resolve) == expected);
+  CHECK_FALSE(cache.AreDirectResolveTargetsOnlyDependents(resolve));
+}
+
 namespace {
 
 /** Texture 1 bound and loaded with a second level, in memory of its own. */

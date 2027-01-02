@@ -466,7 +466,22 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
    */
   u32 GetRenderTargetHeight(u32 pitch_tiles_at_32bpp, xenos::MSAASamples msaa_samples) const;
 
-  virtual std::unique_ptr<RenderTarget> CreateRenderTarget(RenderTargetKey key) = 0;
+  /**
+   * Creates a host render target.
+   *
+   * @param tile_rows Rows of EDRAM tiles from its base that are going to be used. It may be given
+   *                  more, or all that GetRenderTargetHeight allows.
+   */
+  virtual std::unique_ptr<RenderTarget> CreateRenderTarget(RenderTargetKey key, u32 tile_rows) = 0;
+  /**
+   * Makes a render target created with fewer rows of EDRAM tiles taller, keeping its contents.
+   *
+   * @return Whether it has the rows now.
+   */
+  virtual bool GrowRenderTarget([[maybe_unused]] RenderTarget& render_target,
+                                [[maybe_unused]] u32 tile_rows) {
+    return true;
+  }
 
   /** The current frame; 0 means not tracked, which turns reuse off. */
   virtual u64 GetRenderTargetUseFrame() const { return 0; }
@@ -584,7 +599,7 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
    * Finds the render target to copy a resolve from without going through EDRAM. One render target
    * must own the whole source area, with the layout and the format the resolve assumes.
    *
-   * @return The source, or nullopt when there is none or the resolution is scaled.
+   * @return The source, in guest pixels, or nullopt when there is none.
    */
   std::optional<ResolveSource> FindResolveSource(
       const draw_state::ResolveRequest& resolve_info) const;
@@ -617,15 +632,24 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
   /**
    * Makes the render target the owner of the rectangle's tiles ahead of
    * clearing it (the rectangle itself is not transferred in).
+   *
+   * @return False, with nothing changed, if the render target couldn't be made tall enough.
    */
-  void TakeOwnershipForClear(const ClearTarget& target, std::vector<Transfer>& transfers_out);
+  bool TakeOwnershipForClear(const ClearTarget& target, std::vector<Transfer>& transfers_out);
+
+  /**
+   * Whether the render target owns all the rows of tiles that the rectangle touches, so that a part
+   * of what it holds there can be changed without transferring anything to it.
+   */
+  bool IsOwnerOfRectangle(const ClearTarget& target) const;
 
   virtual void RequestPixelShaderInterlockBarrier() {}
 
   /** Clears the ownership ranges after a barrier committed interlocked writes to all EDRAM. */
   void PixelShaderInterlockFullEDRAMBarrierPlaced();
 
-  RenderTarget* GetOrCreateRenderTarget(RenderTargetKey key);
+  /** @param tile_rows Rows of EDRAM tiles from its base that are going to be used. */
+  RenderTarget* GetOrCreateRenderTarget(RenderTargetKey key, u32 tile_rows);
 
  private:
   const xenos::RegisterFile& register_file_;
@@ -701,6 +725,9 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
    */
   bool WouldOwnershipChangeRequireTransfers(RenderTargetKey dest, u32 start_tiles_base_relative,
                                             u32 length_tiles) const;
+  /** GrowRenderTarget, with the memory usage kept up to date. */
+  bool EnsureRenderTargetRows(RenderTarget& render_target, u32 tile_rows);
+
   /**
    * Updates ownership_ranges_ and adds the transfers needed for the change to transfers_append_out
    * when it is not null.

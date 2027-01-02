@@ -82,6 +82,7 @@ class TestRenderTargetCache final : public rex::gpu::RenderTargetCache {
   using RenderTargetCache::GetLastUpdateAccumulatedRenderTargets;
   using RenderTargetCache::GetLastUpdateTransfers;
   using RenderTargetCache::GetRenderTargetsHostMemoryUsage;
+  using RenderTargetCache::IsOwnerOfRectangle;
   using RenderTargetCache::RenderTarget;
   using RenderTargetCache::TakeOwnershipForClear;
   using RenderTargetCache::Transfer;
@@ -93,6 +94,9 @@ class TestRenderTargetCache final : public rex::gpu::RenderTargetCache {
   /** When false, the frame is left to the base class, which does not track it. */
   bool track_frames = true;
   u64 frame = 1;
+  /** Rows of EDRAM tiles of the last render target created or made taller. */
+  u32 tile_rows = 0;
+  u32 grown = 0;
   /** Old and new EDRAM base of each reused render target. */
   std::vector<std::pair<u32, u32>> reused;
 
@@ -100,11 +104,21 @@ class TestRenderTargetCache final : public rex::gpu::RenderTargetCache {
   bool IsGammaFormatHostStorageSeparate() const override { return false; }
   u32 GetMaxRenderTargetWidth() const override { return 16384; }
   u32 GetMaxRenderTargetHeight() const override { return 16384; }
-  std::unique_ptr<RenderTarget> CreateRenderTarget(RenderTargetKey key) override {
+  std::unique_ptr<RenderTarget> CreateRenderTarget(RenderTargetKey key, u32 rows) override {
     auto render_target = std::make_unique<TestRenderTarget>(key, live);
+    render_target->tile_rows = tile_rows = rows;
     render_target->SetHostMemoryUsage(kRenderTargetBytes);
     ++created;
     return render_target;
+  }
+  bool GrowRenderTarget(RenderTarget& render_target, u32 rows) override {
+    auto& test_render_target = static_cast<TestRenderTarget&>(render_target);
+    if (rows > test_render_target.tile_rows) {
+      test_render_target.tile_rows = tile_rows = rows;
+      render_target.SetHostMemoryUsage(render_target.GetHostMemoryUsage() + kRenderTargetBytes);
+      ++grown;
+    }
+    return true;
   }
   bool IsHostDepthEncodingDifferent(rex::xenos::DepthRenderTargetFormat) const override {
     return false;
@@ -121,6 +135,8 @@ class TestRenderTargetCache final : public rex::gpu::RenderTargetCache {
    public:
     TestRenderTarget(RenderTargetKey key, u32& live) : RenderTarget(key), live_(live) { ++live_; }
     ~TestRenderTarget() override { --live_; }
+
+    u32 tile_rows = 0;
 
    private:
     u32& live_;
@@ -408,6 +424,55 @@ rex::gpu::draw_state::ResolveRequest ColorResolve(u32 original_base, u32 tile_of
 
 }  // namespace
 
+REX_TEST_CASE("A render target is as tall as the title uses, and grows when more is needed",
+              "[gpu][render_target]") {
+  CacheFixture fixture;
+  TestRenderTargetCache& cache = fixture.cache;
+  constexpr auto k8888 = ColorRenderTargetFormat::k_8_8_8_8;
+  // 16 pixels per row of tiles.
+  TestRenderTargetCache::RenderTarget* render_target = fixture.DrawColor(100, k8888, 250);
+  REQUIRE(render_target != nullptr);
+  CHECK(cache.tile_rows == 16);
+  CHECK(cache.grown == 0);
+
+  // The same one, with its memory counted again.
+  CHECK(fixture.DrawColor(100, k8888, 720) == render_target);
+  CHECK(cache.created == 1);
+  CHECK(cache.grown == 1);
+  CHECK(cache.tile_rows == 45);
+  CHECK(cache.GetRenderTargetsHostMemoryUsage() == 2 * kRenderTargetBytes);
+
+  // Not made shorter.
+  CHECK(fixture.DrawColor(100, k8888, 16) == render_target);
+  CHECK(cache.grown == 1);
+
+  // A clear applied to it may reach further down than the draws.
+  std::vector<TestRenderTargetCache::Transfer> transfers;
+  CHECK(cache.TakeOwnershipForClear({render_target, {0, 720, 1280, 20}}, transfers));
+  CHECK(cache.grown == 2);
+  CHECK(cache.tile_rows == 47);
+}
+
+REX_TEST_CASE("A render target that stays bound grows with draws that don't use it",
+              "[gpu][render_target]") {
+  CacheFixture fixture;
+  TestRenderTargetCache& cache = fixture.cache;
+  SetColor(*fixture.regs, 0, 100, ColorRenderTargetFormat::k_8_8_8_8);
+  SetColor(*fixture.regs, 1, 1000, ColorRenderTargetFormat::k_8_8_8_8);
+  REQUIRE(fixture.Draw(250, 0xFF));
+  CHECK(cache.created == 2);
+
+  // Only the first one is drawn to.
+  REQUIRE(fixture.Draw(720, 0xF));
+  CHECK(cache.grown == 2);
+  CHECK(cache.tile_rows == 45);
+
+  // Neither is.
+  REQUIRE(fixture.Draw(736, 0));
+  CHECK(cache.grown == 4);
+  CHECK(cache.tile_rows == 46);
+}
+
 REX_TEST_CASE("A resolve source is the one render target that owns all of it",
               "[gpu][render_target]") {
   CacheFixture fixture;
@@ -444,6 +509,25 @@ REX_TEST_CASE("A resolve source is the one render target that owns all of it",
     REQUIRE(fixture.DrawColor(100 + 10 * 16, ColorRenderTargetFormat::k_2_10_10_10, 16));
     CHECK_FALSE(cache.FindResolveSource(resolve));
   }
+}
+
+REX_TEST_CASE("A render target owns a rectangle if it owns every row of tiles it touches",
+              "[gpu][render_target]") {
+  CacheFixture fixture;
+  TestRenderTargetCache& cache = fixture.cache;
+  // 16 tiles of 80x16 pixels a row, around the end of EDRAM.
+  TestRenderTargetCache::RenderTarget* render_target =
+      fixture.DrawColor(2048 - 16 * 16, ColorRenderTargetFormat::k_8_8_8_8, 720);
+  REQUIRE(render_target != nullptr);
+  CHECK(cache.IsOwnerOfRectangle({render_target, {0, 0, 1280, 720}}));
+  CHECK_FALSE(cache.IsOwnerOfRectangle({render_target, {0, 0, 1280, 736}}));
+  CHECK_FALSE(cache.IsOwnerOfRectangle({render_target, {0, 0, 0, 720}}));
+
+  // The rows from 320 to 352.
+  REQUIRE(fixture.DrawColor(4 * 16, ColorRenderTargetFormat::k_2_10_10_10, 32));
+  CHECK(cache.IsOwnerOfRectangle({render_target, {0, 0, 1280, 320}}));
+  CHECK_FALSE(cache.IsOwnerOfRectangle({render_target, {0, 319, 8, 2}}));
+  CHECK(cache.IsOwnerOfRectangle({render_target, {0, 352, 1280, 8}}));
 }
 
 REX_TEST_CASE("A clear through a 4x view goes to the render target that holds the memory",

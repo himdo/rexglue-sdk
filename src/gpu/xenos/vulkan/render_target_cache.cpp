@@ -1081,7 +1081,8 @@ void VulkanRenderTargetCache::EndSubmission() {
 
 std::optional<VulkanRenderTargetCache::DirectResolve> VulkanRenderTargetCache::PrepareDirectResolve(
     const draw_state::ResolveRequest& resolve_info, VulkanTextureCache& texture_cache) {
-  if (!resolve_direct_to_texture_ || !resolve_info.copy_dest_extent_length ||
+  if (!resolve_direct_to_texture_ || IsDrawResolutionScaled() ||
+      !resolve_info.copy_dest_extent_length ||
       (resolve_info.copy_dest_info.copy_dest_swap &&
        !command_processor_.GetVulkanDevice()->GetProperties().imageViewFormatSwizzle)) {
     return std::nullopt;
@@ -1467,7 +1468,7 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
   const bool write_memory =
       resolve_info.copy_dest_extent_length &&
       (!direct_resolve || memory_copy_required || !skip_memory ||
-       (skip_memory == 1 && !texture_cache.AreDirectResolveTargetsOnlyDependents(resolve_info)));
+       (skip_memory != 2 && !texture_cache.AreDirectResolveTargetsOnlyDependents(resolve_info)));
 
   bool copied = false;
   if (write_memory) {
@@ -1738,6 +1739,10 @@ TileMerge::Draw VulkanRenderTargetCache::GetTileMergeDrawAction(u64 bin_select, 
 
 bool VulkanRenderTargetCache::TryForwardClearThrough4xView(
     const fable2::ClearThrough4xView& clear) {
+  if (IsDrawResolutionScaled() || (clear.depth && clear.depth->is_stencil_only) ||
+      (clear.color && clear.color->format == xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT)) {
+    return false;
+  }
   const Transfer::Rectangle view_rectangle = {clear.left, clear.top, clear.right - clear.left,
                                               clear.bottom - clear.top};
   // The render targets holding the memory under the views.
@@ -1772,7 +1777,9 @@ bool VulkanRenderTargetCache::TryForwardClearThrough4xView(
   // Clear them.
   for (u32 i = 0; i < 2; ++i) {
     if (targets[i]) {
-      TakeOwnershipForClear(*targets[i], clear_transfers_[0]);
+      if (!TakeOwnershipForClear(*targets[i], clear_transfers_[0])) {
+        return false;
+      }
       PerformTransfersAndResolveClears(1, &targets[i]->render_target, clear_transfers_, &values[i],
                                        &targets[i]->rectangle);
       if (g_frame_dump.IsActive()) {
@@ -2259,7 +2266,7 @@ u32 VulkanRenderTargetCache::GetMaxRenderTargetHeight() const {
 }
 
 std::unique_ptr<RenderTargetCache::RenderTarget> VulkanRenderTargetCache::CreateRenderTarget(
-    RenderTargetKey key) {
+    RenderTargetKey key, [[maybe_unused]] u32 tile_rows) {
   REX_PROFILE_SCOPE("gpu");
   const gpu::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();

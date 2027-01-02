@@ -63,6 +63,23 @@ class D3D12Settings : public SettingOwner {
               "and create the recorded ones when the game starts instead of on first use, where "
               "creating them causes a hitch",
               kInitOnly);
+  REX_SETTING(
+      bool, fit_render_target_height, true,
+      "Give each host render target only the height that the title uses, and make it taller, "
+      "keeping its contents, when more is needed, instead of always reaching around the "
+      "whole EDRAM. Saves video memory, most with resolution scaling",
+      kInitOnly);
+  REX_SETTING(
+      bool, skip_unused_stencil_bits, true,
+      "When a depth and stencil buffer is copied between host render targets on a GPU where "
+      "a pixel shader can't write the stencil, draw only the stencil bits that the title "
+      "may have set instead of all eight");
+  REX_SETTING(
+      bool, resolve_direct_in_place, true,
+      "With gpu.xenos.resolve_direct_to_texture, write resolves that convert the picture to "
+      "the textures themselves where possible, instead of to a scratch texture that is then "
+      "copied to them",
+      kRequiresRestart);
   REX_SETTING(bool, tiled_shared_memory, true, "Use tiled shared memory", kRequiresRestart);
   REX_SETTING(bool, allow_tearing, true, "Allow variable refresh rate and tearing");
   REX_SETTING(bool, debug, false, "Enable Direct3D 12 and DXGI debug layer", kInitOnly);

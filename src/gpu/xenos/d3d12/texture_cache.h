@@ -222,7 +222,7 @@ class D3D12TextureCache final : public TextureCache {
    * Copies the rectangle at source_x, source_y of the source to the textures that
    * PrepareDirectResolve selected and makes them up to date. The source must be in the copy source
    * state, or, if resolve_format is not DXGI_FORMAT_UNKNOWN, in the resolve source state, its
-   * barrier pushed.
+   * barrier pushed. The coordinates are in guest pixels, and scaled here.
    *
    * @param resolve_format The format to average the samples of a multisampled source in, or
    *                       DXGI_FORMAT_UNKNOWN for a copy.
@@ -231,6 +231,31 @@ class D3D12TextureCache final : public TextureCache {
   void CommitDirectResolve(const draw_state::ResolveRequest& resolve_info, ID3D12Resource* source,
                            DXGI_FORMAT resolve_format, u32 source_x, u32 source_y,
                            bool is_memory_written);
+
+  /** Whether a compute shader can write all the textures that PrepareDirectResolve selected. */
+  bool CanWriteDirectResolveTargets() const;
+  /** A part of a texture to write for a direct resolve, in guest pixels except for the fill. */
+  struct DirectResolveDestination {
+    ID3D12Resource* resource;
+    u32 level;
+    u32 x;
+    u32 y;
+    u32 width;
+    u32 height;
+    /** See GetDirectResolveFill. */
+    u32 fill_x;
+    u32 fill_y;
+  };
+  /**
+   * Calls a function for each texture that PrepareDirectResolve selected, in the unordered access
+   * state with its barrier pushed. FinishDirectResolve must follow, after the copy to memory if
+   * there is one.
+   *
+   * @return False if the function returned false for one. Its contents are undefined then.
+   */
+  bool WriteDirectResolveTargets(const draw_state::ResolveRequest& resolve_info,
+                                 const std::function<bool(const DirectResolveDestination&)>& write);
+  using TextureCache::FinishDirectResolve;
 
  protected:
   bool IsSignedVersionSeparateForFormat(TextureKey key) const override;
@@ -251,6 +276,14 @@ class D3D12TextureCache final : public TextureCache {
   bool IsDirectResolveFormat(xenos::TextureFormat format) const override;
 
  private:
+  /**
+   * With resolution scaling, the path through memory fills the first host pixels of a resolve, not
+   * covered because of the half-pixel offset, with the ones next to them.
+   *
+   * @return How many columns and rows, in host pixels.
+   */
+  std::pair<u32, u32> GetDirectResolveFill(const draw_state::ResolveRequest& resolve_info) const;
+
   struct HostFormat {
     /** Typeless when the signedness or number representation differs. */
     DXGI_FORMAT dxgi_format_resource;
@@ -308,6 +341,8 @@ class D3D12TextureCache final : public TextureCache {
     ~D3D12Texture();
 
     ID3D12Resource* GetResource() const { return resource_.Get(); }
+    /** Whether the resource was created with unordered access. */
+    bool HasUnorderedAccess() const { return has_unordered_access_; }
 
     D3D12_RESOURCE_STATES SetResourceState(D3D12_RESOURCE_STATES new_state) {
       D3D12_RESOURCE_STATES old_state = resource_state_;
@@ -328,6 +363,7 @@ class D3D12TextureCache final : public TextureCache {
     Microsoft::WRL::ComPtr<ID3D12Resource> resource_;
     D3D12_RESOURCE_STATES resource_state_;
     std::unique_ptr<D3D12Texture> texture_3d_as_2d_;
+    bool has_unordered_access_ = false;
 
     /** Bindful uses the non shader visible cache, bindless the global shader visible heap. */
     std::unordered_map<SRVDescriptorKey, u32, SRVDescriptorKey::Hasher> srv_descriptors_;

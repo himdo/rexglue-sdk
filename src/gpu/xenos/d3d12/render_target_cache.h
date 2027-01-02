@@ -146,7 +146,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   u32 GetMaxRenderTargetWidth() const override { return D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION; }
   u32 GetMaxRenderTargetHeight() const override { return D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION; }
 
-  std::unique_ptr<RenderTarget> CreateRenderTarget(RenderTargetKey key) override;
+  std::unique_ptr<RenderTarget> CreateRenderTarget(RenderTargetKey key, u32 tile_rows) override;
+  bool GrowRenderTarget(RenderTarget& render_target, u32 tile_rows) override;
   u64 GetRenderTargetUseFrame() const override;
   void RenderTargetReused(RenderTarget& render_target, RenderTargetKey old_key) override;
 
@@ -228,14 +229,16 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
      *
      * @param key Selects the EDRAM base, pitch, MSAA sample count, depth or color and format.
      * @param descriptor_load_separate Descriptor for bit exact loading, if the format differs.
+     * @param tile_rows Rows of EDRAM tiles the resource has.
      */
     D3D12RenderTarget(RenderTargetKey key, ID3D12Resource* resource,
                       gpu::d3d12::D3D12CPUDescriptorPool::Descriptor&& descriptor_draw,
                       gpu::d3d12::D3D12CPUDescriptorPool::Descriptor&& descriptor_load_separate,
                       gpu::d3d12::D3D12CPUDescriptorPool::Descriptor&& descriptor_srv,
                       gpu::d3d12::D3D12CPUDescriptorPool::Descriptor&& descriptor_srv_stencil,
-                      D3D12_RESOURCE_STATES resource_state)
+                      D3D12_RESOURCE_STATES resource_state, u32 tile_rows)
         : RenderTarget(key),
+          tile_rows_(tile_rows),
           resource_(resource),
           descriptor_draw_(std::move(descriptor_draw)),
           descriptor_load_separate_(std::move(descriptor_load_separate)),
@@ -244,6 +247,51 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
           resource_state_(resource_state) {}
 
     ID3D12Resource* GetResource() const { return resource_.Get(); }
+    u32 GetTileRows() const { return tile_rows_; }
+    /** Exchanges the resource and all that describes it with a render target of the same key. */
+    void SwapStorage(D3D12RenderTarget& other) {
+      REX_ASSERT(GetKey() == other.GetKey());
+      const u64 host_memory_usage = GetHostMemoryUsage();
+      SetHostMemoryUsage(other.GetHostMemoryUsage());
+      other.SetHostMemoryUsage(host_memory_usage);
+      std::swap(tile_rows_, other.tile_rows_);
+      std::swap(resource_, other.resource_);
+      std::swap(descriptor_draw_, other.descriptor_draw_);
+      std::swap(descriptor_load_separate_, other.descriptor_load_separate_);
+      std::swap(descriptor_srv_, other.descriptor_srv_);
+      std::swap(descriptor_srv_stencil_, other.descriptor_srv_stencil_);
+      std::swap(resource_state_, other.resource_state_);
+      std::swap(stencil_row_bits_, other.stencil_row_bits_);
+    }
+
+    /**
+     * The stencil bits that may be 1 somewhere in each row of tiles of a depth render target, so
+     * transfers don't need to draw those that are 0 everywhere. Known after InitializeStencil.
+     */
+    bool IsStencilInitialized() const { return !stencil_row_bits_.empty(); }
+    void InitializeStencil(u8 value) { stencil_row_bits_.assign(tile_rows_, value); }
+    u8 GetPossibleStencilBits() const {
+      u8 bits = stencil_row_bits_.empty() ? UINT8_MAX : 0;
+      for (const u8 row_bits : stencil_row_bits_) {
+        bits |= row_bits;
+      }
+      return bits;
+    }
+    u8 GetPossibleStencilBits(u32 row) const {
+      return row < stencil_row_bits_.size() ? stencil_row_bits_[row] : UINT8_MAX;
+    }
+    void AddPossibleStencilBits(u8 bits, u32 first_row, u32 end_row) {
+      for (u32 row = first_row; row < end_row && row < stencil_row_bits_.size(); ++row) {
+        stencil_row_bits_[row] |= bits;
+      }
+    }
+    /** For rows that are overwritten whole. */
+    void SetPossibleStencilBits(u8 bits, u32 first_row, u32 end_row) {
+      for (u32 row = first_row; row < end_row && row < stencil_row_bits_.size(); ++row) {
+        stencil_row_bits_[row] = bits;
+      }
+    }
+
     const gpu::d3d12::D3D12CPUDescriptorPool::Descriptor& GetDescriptorDraw() const {
       return descriptor_draw_;
     }
@@ -275,6 +323,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     void SetTemporarySortIndex(u32 index) { temporary_sort_index_ = index; }
 
    private:
+    u32 tile_rows_;
     Microsoft::WRL::ComPtr<ID3D12Resource> resource_;
     gpu::d3d12::D3D12CPUDescriptorPool::Descriptor descriptor_draw_;
     gpu::d3d12::D3D12CPUDescriptorPool::Descriptor descriptor_load_separate_;
@@ -282,11 +331,24 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     gpu::d3d12::D3D12CPUDescriptorPool::Descriptor descriptor_srv_;
     gpu::d3d12::D3D12CPUDescriptorPool::Descriptor descriptor_srv_stencil_;
     D3D12_RESOURCE_STATES resource_state_;
+    std::vector<u8> stencil_row_bits_;
     /** Temporary storage for indices in transfers and dumps. */
     u32 temporary_srv_descriptor_index_ = UINT32_MAX;
     u32 temporary_srv_descriptor_index_stencil_ = UINT32_MAX;
     u32 temporary_sort_index_ = 0;
   };
+
+  /** Updates the possible stencil bits for a draw with the current registers. */
+  void TrackStencilDraw(D3D12RenderTarget& render_target,
+                        xenos::reg::RB_DEPTHCONTROL normalized_depth_control) const;
+  /** Updates the possible stencil bits for a rectangle, in guest pixels, cleared to a value. */
+  static void TrackStencilClear(D3D12RenderTarget& render_target,
+                                const Transfer::Rectangle& rectangle, u8 value);
+  /** Updates the possible stencil bits for ownership transfers into the render target. */
+  static void TrackStencilTransfers(D3D12RenderTarget& render_target,
+                                    const std::vector<Transfer>& transfers);
+  /** Clears the stencil alone if the render target already owns all of the rectangle. */
+  bool TryClearStencil(const ClearTarget& target, u8 value);
 
   enum TransferCBVRegister : u8 {
     kTransferCBVRegisterStencilMask,
@@ -599,6 +661,15 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     }
   };
 
+  /** How a direct resolve converts the picture. */
+  enum class DirectConvertMode : u8 {
+    kHDR,   /**< 2:10:10:10 float to 16_16_16_16_FLOAT (resolve_direct_hdr_depth). */
+    kDepth, /**< float24 to 24_8_FLOAT (resolve_direct_hdr_depth). */
+    k8888,  /**< 2:10:10:10 to 8888, single sampled only. */
+
+    kCount,
+  };
+
   /**
    * Direct resolve: a copy of one host render target's rectangle straight into the host textures
    * that hold this data.
@@ -609,9 +680,10 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     u32 height;
     /** Not DXGI_FORMAT_UNKNOWN if the samples are averaged by a resolve. */
     DXGI_FORMAT resolve_format = DXGI_FORMAT_UNKNOWN;
-    /** Converted by a compute shader into a scratch texture, then copied. */
+    /** Converted by a compute shader, into the textures or into a scratch texture. */
     bool is_converted = false;
-    /** The scratch texture, once converted. */
+    DirectConvertMode convert_mode = DirectConvertMode::kHDR;
+    /** The scratch texture, once converted into it. Null if converted into the textures. */
     ID3D12Resource* converted = nullptr;
     /** Host samples to average, the second is < 0 for one sample. */
     i32 samples[2] = {0, -1};
@@ -628,20 +700,29 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
                             const DirectResolve& direct_resolve, D3D12TextureCache& texture_cache,
                             bool is_memory_written);
   /**
-   * resolve_direct_hdr_depth: a compute shader converts the render target the way the path through
-   * EDRAM and memory would (2:10:10:10 float samples quantized to 7e3 and averaged; depth encoded
-   * as 20e4 and decoded again) into a scratch texture, which the texture cache copies into the
-   * textures. Everything it needs is created on first use.
+   * A compute shader converts the render target the way the path through EDRAM and memory would
+   * (2:10:10:10 float samples quantized to 7e3 and averaged; depth encoded as 20e4 and decoded
+   * again; 2:10:10:10 rounded to 8888) into the textures, or, if it can't write those, into a
+   * scratch texture, which the texture cache copies to them. Everything it needs is created on
+   * first use.
    */
-  bool EnsureDirectConvert(bool is_depth, bool is_multisampled);
+  bool EnsureDirectConvert(DirectConvertMode mode, bool is_multisampled, bool needs_texture);
   /**
-   * Records the conversion.
+   * Records the conversion into a destination in the unordered access state, its barrier pushed.
+   *
+   * @return False if no descriptors could be obtained.
+   */
+  bool DispatchDirectConvert(const DirectResolve& direct_resolve,
+                             const D3D12TextureCache::DirectResolveDestination& destination);
+  /**
+   * Records the conversion into the scratch texture.
    *
    * @return The scratch texture (in the copy source state, its barrier pushed), or null if no
    *         descriptors could be obtained.
    */
   ID3D12Resource* RunDirectConvert(const DirectResolve& direct_resolve);
 
+  /** In guest pixels. */
   static constexpr u32 kDirectConvertTextureSize = 1280;
   struct DirectConvert {
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipelines[2]; /**< Single sampled, multisampled. */
@@ -650,8 +731,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     bool failed = false;
   };
   Microsoft::WRL::ComPtr<ID3D12RootSignature> direct_convert_root_signature_;
-  /** For color [0] and depth [1] render targets. */
-  std::array<DirectConvert, 2> direct_convert_;
+  std::array<DirectConvert, static_cast<size_t>(DirectConvertMode::kCount)> direct_convert_;
 
   struct DirectResolvePushConstants {
     draw_state::ResolveCopyShaderConstants resolve;
@@ -723,7 +803,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     kDump = 2,
     kRenderTarget = 3,
   };
-  void RecordInternalPipeline(InternalPipelineType type, u32 key);
+  void RecordInternalPipeline(InternalPipelineType type, u64 key);
   bool TryResolveCopyDirectly(const draw_state::ResolveRequest& resolve_info,
                               draw_state::ResolveCopyShaderIndex copy_shader,
                               bool draw_resolution_scaled);
@@ -805,6 +885,12 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
 
   /** rt_pipeline_prewarm record file, closed if not recording. */
   std::fstream internal_pipeline_storage_file_;
+
+  /**
+   * Resources replaced by taller ones (fit_render_target_height) and the submission that copied
+   * from them, kept until the GPU is done with it.
+   */
+  std::deque<std::pair<u64, std::unique_ptr<D3D12RenderTarget>>> retired_render_targets_;
 
   /** Parameter 0 is 2 root constants (red, green). */
   ID3D12RootSignature* uint32_rtv_clear_root_signature_ = nullptr;

@@ -56,6 +56,7 @@ namespace shaders {
 #include "../shaders/bytecode/d3d12_5_1/resolve_clear_32bpp_scaled_cs.h"
 #include "../shaders/bytecode/d3d12_5_1/resolve_clear_64bpp_cs.h"
 #include "../shaders/bytecode/d3d12_5_1/resolve_clear_64bpp_scaled_cs.h"
+#include "../shaders/bytecode/d3d12_5_1/resolve_direct_convert_8888_cs.h"
 #include "../shaders/bytecode/d3d12_5_1/resolve_direct_convert_depth_cs.h"
 #include "../shaders/bytecode/d3d12_5_1/resolve_direct_convert_depth_msaa_cs.h"
 #include "../shaders/bytecode/d3d12_5_1/resolve_direct_convert_hdr_cs.h"
@@ -89,7 +90,14 @@ struct DirectConvertConstants {
   i32 sample_0;
   i32 sample_1;
   u32 round_depth;
+  u32 padding;
+  u32 dest_offset[2];
+  u32 fill[2];
 };
+
+/** What each DirectConvertMode writes. */
+constexpr DXGI_FORMAT kDirectConvertFormats[] = {DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                                 DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM};
 
 }  // namespace
 
@@ -946,6 +954,17 @@ void D3D12RenderTargetCache::InitializeInternalPipelineStorage(
   std::sort(records.begin(), records.end());
   records.erase(std::unique(records.begin(), records.end()), records.end());
 
+  // The upper 32 bits of the key of a render target are the rows of EDRAM tiles it had. One that
+  // grew was recorded with each height, and only the largest is needed.
+  const bool fit_height = command_processor_.GetD3D12Settings().fit_render_target_height.Get();
+  std::unordered_map<u32, u32> render_target_rows;
+  for (const InternalPipelineRecord& stored : records) {
+    if (static_cast<InternalPipelineType>(stored.type) == InternalPipelineType::kRenderTarget) {
+      u32& rows = render_target_rows[static_cast<u32>(stored.key)];
+      rows = std::max(rows, static_cast<u32>(stored.key >> 32));
+    }
+  }
+
   // The file is kept for recording only after this, so what is created here is not recorded again.
   u32 pipelines_created = 0;
   u32 render_targets_created = 0;
@@ -969,7 +988,13 @@ void D3D12RenderTargetCache::InitializeInternalPipelineStorage(
       case InternalPipelineType::kRenderTarget: {
         RenderTargetKey key;
         key.key = static_cast<u32>(stored.key);
-        if (!key.IsEmpty() && key.pitch_tiles_at_32bpp && GetOrCreateRenderTarget(key)) {
+        const u32 rows = render_target_rows[key.key];
+        if (static_cast<u32>(stored.key >> 32) != rows || (fit_height && !rows)) {
+          // Recorded with more rows too, or by a version that didn't record them.
+          break;
+        }
+        if (!key.IsEmpty() && key.pitch_tiles_at_32bpp &&
+            GetOrCreateRenderTarget(key, fit_height ? rows : UINT32_MAX)) {
           ++render_targets_created;
         }
       } break;
@@ -986,7 +1011,7 @@ void D3D12RenderTargetCache::InitializeInternalPipelineStorage(
   internal_pipeline_storage_file_ = std::move(file);
 }
 
-void D3D12RenderTargetCache::RecordInternalPipeline(InternalPipelineType type, u32 key) {
+void D3D12RenderTargetCache::RecordInternalPipeline(InternalPipelineType type, u64 key) {
   if (!internal_pipeline_storage_file_.is_open()) {
     return;
   }
@@ -998,6 +1023,8 @@ void D3D12RenderTargetCache::RecordInternalPipeline(InternalPipelineType type, u
 
 void D3D12RenderTargetCache::Shutdown(bool from_destructor) {
   internal_pipeline_storage_file_.close();
+
+  retired_render_targets_.clear();
 
   hdr_frontbuffer_.Reset();
   hdr_frontbuffers_retired_.clear();
@@ -1090,6 +1117,10 @@ void D3D12RenderTargetCache::CompletedSubmissionUpdated() {
   if (transfer_vertex_buffer_pool_) {
     transfer_vertex_buffer_pool_->Reclaim(command_processor_.GetCompletedSubmission());
   }
+  while (!retired_render_targets_.empty() &&
+         retired_render_targets_.front().first <= command_processor_.GetCompletedSubmission()) {
+    retired_render_targets_.pop_front();
+  }
 }
 
 void D3D12RenderTargetCache::BeginSubmission() {
@@ -1116,6 +1147,9 @@ bool D3D12RenderTargetCache::TryForwardClearThrough4xView(const fable2::ClearThr
     if (!targets[0]) {
       return false;
     }
+    if (clear.depth->is_stencil_only) {
+      return TryClearStencil(*targets[0], static_cast<u8>(clear.depth->value & 0xFF));
+    }
     const RenderTargetKey key = targets[0]->render_target->GetKey();
     if (key.is_depth && key.GetDepthFormat() != clear.depth->format) {
       return false;
@@ -1137,7 +1171,10 @@ bool D3D12RenderTargetCache::TryForwardClearThrough4xView(const fable2::ClearThr
   // Clear them.
   for (u32 i = 0; i < 2; ++i) {
     if (targets[i]) {
-      TakeOwnershipForClear(*targets[i], clear_transfers_[0]);
+      if (!TakeOwnershipForClear(*targets[i], clear_transfers_[0])) {
+        // Drawn instead, which clears the same again if one of the two is done.
+        return false;
+      }
       PerformTransfersAndResolveClears(1, &targets[i]->render_target, clear_transfers_, &values[i],
                                        &targets[i]->rectangle);
       if (g_frame_dump.IsActive()) {
@@ -1146,6 +1183,112 @@ bool D3D12RenderTargetCache::TryForwardClearThrough4xView(const fable2::ClearThr
     }
   }
   return true;
+}
+
+bool D3D12RenderTargetCache::TryClearStencil(const ClearTarget& target, u8 value) {
+  auto& render_target = *static_cast<D3D12RenderTarget*>(target.render_target);
+  // The stencil is in the same bits in both depth formats, so which one it is doesn't matter.
+  if (!render_target.GetKey().is_depth || !render_target.IsStencilInitialized() ||
+      !IsOwnerOfRectangle(target)) {
+    return false;
+  }
+  command_processor_.PushTransitionBarrier(
+      render_target.GetResource(), render_target.SetResourceState(D3D12_RESOURCE_STATE_DEPTH_WRITE),
+      D3D12_RESOURCE_STATE_DEPTH_WRITE);
+  command_processor_.SubmitBarriers();
+  const Transfer::Rectangle& rectangle = target.rectangle;
+  const u32 scale_x = GetDrawResolutionScaleX();
+  const u32 scale_y = GetDrawResolutionScaleY();
+  const D3D12_RECT clear_rect = {
+      static_cast<LONG>(rectangle.x_pixels * scale_x),
+      static_cast<LONG>(rectangle.y_pixels * scale_y),
+      static_cast<LONG>((rectangle.x_pixels + rectangle.width_pixels) * scale_x),
+      static_cast<LONG>((rectangle.y_pixels + rectangle.height_pixels) * scale_y)};
+  command_processor_.GetDeferredCommandList().D3DClearDepthStencilView(
+      render_target.GetDescriptorDraw().GetHandle(), D3D12_CLEAR_FLAG_STENCIL, 0.0f, value, 1,
+      &clear_rect);
+  TrackStencilClear(render_target, rectangle, value);
+  render_target.SetLastUseFrame(GetRenderTargetUseFrame());
+  if (g_frame_dump.IsActive()) {
+    DumpForwardedClear(target, value);
+  }
+  return true;
+}
+
+void D3D12RenderTargetCache::TrackStencilDraw(
+    D3D12RenderTarget& render_target, xenos::reg::RB_DEPTHCONTROL normalized_depth_control) const {
+  const xenos::RegisterFile& regs = GetRegisterFile();
+  draw_state::Scissor scissor;
+  draw_state::GetScissor(regs, scissor);
+  const u32 tile_height =
+      xenos::kEDRAMTileHeightSamples >>
+      static_cast<u32>(render_target.GetKey().msaa_samples >= xenos::MSAASamples::k2X);
+  const u32 first_row = scissor.offset[1] / tile_height;
+  const u32 end_row = (scissor.offset[1] + scissor.extent[1] + (tile_height - 1)) / tile_height;
+  const auto add_bits = [&](xenos::reg::RB_STENCILREFMASK ref_mask, xenos::StencilOp fail,
+                            xenos::StencilOp depth_fail, xenos::StencilOp pass) {
+    u32 bits = 0;
+    for (const xenos::StencilOp op : {fail, depth_fail, pass}) {
+      if (op == xenos::StencilOp::kReplace) {
+        bits |= ref_mask.stencilref;
+      } else if (op != xenos::StencilOp::kKeep && op != xenos::StencilOp::kZero) {
+        bits = UINT8_MAX;
+      }
+    }
+    render_target.AddPossibleStencilBits(static_cast<u8>(bits & ref_mask.stencilwritemask),
+                                         first_row, end_row);
+  };
+  const auto front = regs.Get<xenos::reg::RB_STENCILREFMASK>();
+  add_bits(front, normalized_depth_control.stencilfail, normalized_depth_control.stencilzfail,
+           normalized_depth_control.stencilzpass);
+  if (normalized_depth_control.backface_enable) {
+    // Either set of operations may be used with either reference value.
+    const auto back =
+        regs.Get<xenos::reg::RB_STENCILREFMASK>(xenos::Register::RB_STENCILREFMASK_BF);
+    add_bits(back, normalized_depth_control.stencilfail, normalized_depth_control.stencilzfail,
+             normalized_depth_control.stencilzpass);
+    for (const auto ref_mask : {front, back}) {
+      add_bits(ref_mask, normalized_depth_control.stencilfail_bf,
+               normalized_depth_control.stencilzfail_bf, normalized_depth_control.stencilzpass_bf);
+    }
+  }
+}
+
+void D3D12RenderTargetCache::TrackStencilClear(D3D12RenderTarget& render_target,
+                                               const Transfer::Rectangle& rectangle, u8 value) {
+  const RenderTargetKey key = render_target.GetKey();
+  const u32 tile_height = xenos::kEDRAMTileHeightSamples >>
+                          static_cast<u32>(key.msaa_samples >= xenos::MSAASamples::k2X);
+  const u32 bottom = rectangle.y_pixels + rectangle.height_pixels;
+  render_target.AddPossibleStencilBits(value, rectangle.y_pixels / tile_height,
+                                       (bottom + (tile_height - 1)) / tile_height);
+  if (!rectangle.x_pixels && rectangle.width_pixels >= key.GetWidth()) {
+    render_target.SetPossibleStencilBits(
+        value, (rectangle.y_pixels + (tile_height - 1)) / tile_height, bottom / tile_height);
+  }
+}
+
+void D3D12RenderTargetCache::TrackStencilTransfers(D3D12RenderTarget& render_target,
+                                                   const std::vector<Transfer>& transfers) {
+  const RenderTargetKey key = render_target.GetKey();
+  const u32 pitch_tiles = key.GetPitchTiles();
+  for (const Transfer& transfer : transfers) {
+    const auto& source = *static_cast<const D3D12RenderTarget*>(transfer.source);
+    const RenderTargetKey source_key = source.GetKey();
+    const bool has_same_rows = source_key.is_depth && source_key.base_tiles == key.base_tiles &&
+                               source_key.GetPitchTiles() == pitch_tiles;
+    const u8 all_bits = source_key.is_depth ? source.GetPossibleStencilBits() : UINT8_MAX;
+    const u32 start = (transfer.start_tiles - key.base_tiles) & (xenos::kEDRAMTileCount - 1);
+    const u32 end = start + (transfer.end_tiles - transfer.start_tiles);
+    for (u32 row = start / pitch_tiles; row * pitch_tiles < end; ++row) {
+      const u8 bits = has_same_rows ? source.GetPossibleStencilBits(row) : all_bits;
+      if (row * pitch_tiles >= start && (row + 1) * pitch_tiles <= end) {
+        render_target.SetPossibleStencilBits(bits, row, row + 1);
+      } else {
+        render_target.AddPossibleStencilBits(bits, row, row + 1);
+      }
+    }
+  }
 }
 
 bool D3D12RenderTargetCache::Update(bool is_rasterization_done,
@@ -1161,6 +1304,10 @@ bool D3D12RenderTargetCache::Update(bool is_rasterization_done,
       RenderTarget* const* depth_and_color_render_targets = GetLastUpdateAccumulatedRenderTargets();
       PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
                                        depth_and_color_render_targets, GetLastUpdateTransfers());
+      if (depth_and_color_render_targets[0] && normalized_depth_control.stencil_enable) {
+        TrackStencilDraw(*static_cast<D3D12RenderTarget*>(depth_and_color_render_targets[0]),
+                         normalized_depth_control);
+      }
       SetCommandListRenderTargets(depth_and_color_render_targets);
     } break;
     case Path::kPixelShaderInterlock: {
@@ -1264,8 +1411,12 @@ std::optional<D3D12RenderTargetCache::DirectResolve> D3D12RenderTargetCache::Pre
   DirectResolve direct_resolve{};
   const xenos::ColorRenderTargetFormat color_format =
       xenos::GetStorageColorFormat(static_cast<xenos::ColorRenderTargetFormat>(edram_info.format));
-  if (!is_depth && (color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
-                    color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10)) {
+  if (!is_depth && color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10 &&
+      dest_format == xenos::TextureFormat::k_8_8_8_8 && msaa_samples == xenos::MSAASamples::k1X) {
+    direct_resolve.is_converted = true;
+    direct_resolve.convert_mode = DirectConvertMode::k8888;
+  } else if (!is_depth && (color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
+                           color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10)) {
     // Copies don't convert: only from render targets whose host format holds exactly the bits the
     // path through memory writes, to textures of the same host format.
     if (dest_format != (color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8
@@ -1288,7 +1439,7 @@ std::optional<D3D12RenderTargetCache::DirectResolve> D3D12RenderTargetCache::Pre
     }
   } else {
     // 2:10:10:10 float color and float24 depth (resolve_direct_hdr_depth): converted by a compute
-    // shader into a scratch texture, then copied.
+    // shader.
     const bool is_convertible =
         is_depth ? static_cast<xenos::DepthRenderTargetFormat>(edram_info.format) ==
                            xenos::DepthRenderTargetFormat::kD24FS8 &&
@@ -1300,6 +1451,7 @@ std::optional<D3D12RenderTargetCache::DirectResolve> D3D12RenderTargetCache::Pre
       return std::nullopt;
     }
     direct_resolve.is_converted = true;
+    direct_resolve.convert_mode = is_depth ? DirectConvertMode::kDepth : DirectConvertMode::kHDR;
     // The samples: one, or (color only) the average of both of 2x.
     if (msaa_samples == xenos::MSAASamples::k2X) {
       const auto get_host_sample = [this](u32 guest_sample) {
@@ -1335,21 +1487,32 @@ std::optional<D3D12RenderTargetCache::DirectResolve> D3D12RenderTargetCache::Pre
   direct_resolve.width = static_cast<u32>(resolve_info.coordinate_info.width_div_8)
                          << xenos::kResolveAlignmentPixelsLog2;
   direct_resolve.height = resolve_info.height_div_8 << xenos::kResolveAlignmentPixelsLog2;
-  if (direct_resolve.is_converted && (direct_resolve.width > kDirectConvertTextureSize ||
-                                      direct_resolve.height > kDirectConvertTextureSize)) {
-    return std::nullopt;
-  }
   if (!texture_cache.PrepareDirectResolve(resolve_info, direct_resolve.width,
                                           direct_resolve.height)) {
     return std::nullopt;
   }
   if (direct_resolve.is_converted) {
-    // Here, not when copying: it may fail, and then the resolve must go through memory.
-    if (EnsureDirectConvert(is_depth, msaa_samples != xenos::MSAASamples::k1X)) {
-      direct_resolve.converted = RunDirectConvert(direct_resolve);
-    }
-    if (!direct_resolve.converted) {
+    // Here, not when copying: it may fail, and then the resolve must go through memory, which makes
+    // the textures load again.
+    const bool is_in_place = texture_cache.CanWriteDirectResolveTargets();
+    if ((!is_in_place && (direct_resolve.width > kDirectConvertTextureSize ||
+                          direct_resolve.height > kDirectConvertTextureSize)) ||
+        !EnsureDirectConvert(direct_resolve.convert_mode, msaa_samples != xenos::MSAASamples::k1X,
+                             !is_in_place)) {
       return std::nullopt;
+    }
+    if (is_in_place) {
+      if (!texture_cache.WriteDirectResolveTargets(
+              resolve_info, [&](const D3D12TextureCache::DirectResolveDestination& destination) {
+                return DispatchDirectConvert(direct_resolve, destination);
+              })) {
+        return std::nullopt;
+      }
+    } else {
+      direct_resolve.converted = RunDirectConvert(direct_resolve);
+      if (!direct_resolve.converted) {
+        return std::nullopt;
+      }
     }
   }
   return direct_resolve;
@@ -1359,6 +1522,10 @@ void D3D12RenderTargetCache::PerformDirectResolve(const draw_state::ResolveReque
                                                   const DirectResolve& direct_resolve,
                                                   D3D12TextureCache& texture_cache,
                                                   bool is_memory_written) {
+  if (direct_resolve.is_converted && !direct_resolve.converted) {
+    texture_cache.FinishDirectResolve(resolve_info, is_memory_written);
+    return;
+  }
   if (direct_resolve.is_converted) {
     texture_cache.CommitDirectResolve(resolve_info, direct_resolve.converted, DXGI_FORMAT_UNKNOWN,
                                       0, 0, is_memory_written);
@@ -1375,10 +1542,11 @@ void D3D12RenderTargetCache::PerformDirectResolve(const draw_state::ResolveReque
                                     direct_resolve.source.y, is_memory_written);
 }
 
-bool D3D12RenderTargetCache::EnsureDirectConvert(bool is_depth, bool is_multisampled) {
-  DirectConvert& convert = direct_convert_[is_depth];
+bool D3D12RenderTargetCache::EnsureDirectConvert(DirectConvertMode mode, bool is_multisampled,
+                                                 bool needs_texture) {
+  DirectConvert& convert = direct_convert_[static_cast<size_t>(mode)];
   Microsoft::WRL::ComPtr<ID3D12PipelineState>& pipeline = convert.pipelines[is_multisampled];
-  if (pipeline) {
+  if (pipeline && (convert.texture || !needs_texture)) {
     return true;
   }
   if (convert.failed) {
@@ -1426,15 +1594,15 @@ bool D3D12RenderTargetCache::EnsureDirectConvert(bool is_depth, bool is_multisam
     }
   }
 
-  if (!convert.texture) {
+  if (needs_texture && !convert.texture) {
     D3D12_RESOURCE_DESC resource_desc;
     resource_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     resource_desc.Alignment = 0;
-    resource_desc.Width = kDirectConvertTextureSize;
-    resource_desc.Height = kDirectConvertTextureSize;
+    resource_desc.Width = u64{kDirectConvertTextureSize} * GetDrawResolutionScaleX();
+    resource_desc.Height = kDirectConvertTextureSize * GetDrawResolutionScaleY();
     resource_desc.DepthOrArraySize = 1;
     resource_desc.MipLevels = 1;
-    resource_desc.Format = is_depth ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    resource_desc.Format = kDirectConvertFormats[static_cast<size_t>(mode)];
     resource_desc.SampleDesc.Count = 1;
     resource_desc.SampleDesc.Quality = 0;
     resource_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -1444,20 +1612,27 @@ bool D3D12RenderTargetCache::EnsureDirectConvert(bool is_depth, bool is_multisam
             &resource_desc, convert.state, nullptr, IID_PPV_ARGS(&convert.texture)))) {
       REXGPU_FAIL(false, "Failed to create the direct resolve conversion texture");
     }
-    convert.texture->SetName(is_depth ? L"Direct Resolve Convert Depth"
-                                      : L"Direct Resolve Convert HDR");
+    convert.texture->SetName(mode == DirectConvertMode::kDepth  ? L"Direct Resolve Convert Depth"
+                             : mode == DirectConvertMode::k8888 ? L"Direct Resolve Convert 8888"
+                                                                : L"Direct Resolve Convert HDR");
+  }
+  if (pipeline) {
+    convert.failed = false;
+    return true;
   }
 
   struct {
     const void* code;
     size_t size;
-  } const shaders[2][2] = {
+  } const shaders[static_cast<size_t>(DirectConvertMode::kCount)][2] = {
       {{shaders::kResolveDirectConvertHDRCS, sizeof(shaders::kResolveDirectConvertHDRCS)},
        {shaders::kResolveDirectConvertHDRMSAACS, sizeof(shaders::kResolveDirectConvertHDRMSAACS)}},
       {{shaders::kResolveDirectConvertDepthCS, sizeof(shaders::kResolveDirectConvertDepthCS)},
        {shaders::kResolveDirectConvertDepthMSAACS,
-        sizeof(shaders::kResolveDirectConvertDepthMSAACS)}}};
-  const auto& shader = shaders[is_depth][is_multisampled];
+        sizeof(shaders::kResolveDirectConvertDepthMSAACS)}},
+      {{shaders::kResolveDirectConvert8888CS, sizeof(shaders::kResolveDirectConvert8888CS)}, {}}};
+  const auto& shader = shaders[static_cast<size_t>(mode)][is_multisampled];
+  REX_ASSERT(shader.code != nullptr);
   pipeline.Attach(gpu::d3d12::objects::CreateComputePipeline(device, shader.code, shader.size,
                                                              direct_convert_root_signature_.Get()));
   if (!pipeline) {
@@ -1467,44 +1642,69 @@ bool D3D12RenderTargetCache::EnsureDirectConvert(bool is_depth, bool is_multisam
   return true;
 }
 
-ID3D12Resource* D3D12RenderTargetCache::RunDirectConvert(const DirectResolve& direct_resolve) {
+bool D3D12RenderTargetCache::DispatchDirectConvert(
+    const DirectResolve& direct_resolve,
+    const D3D12TextureCache::DirectResolveDestination& destination) {
   auto& render_target = *static_cast<D3D12RenderTarget*>(direct_resolve.source.render_target);
-  const RenderTargetKey key = render_target.GetKey();
-  DirectConvert& convert = direct_convert_[key.is_depth];
   // Source SRV and destination UAV.
   gpu::d3d12::objects::DescriptorCPUGPUHandlePair descriptors[2];
   if (!command_processor_.RequestOneUseSingleViewDescriptors(2, descriptors)) {
-    return nullptr;
+    return false;
   }
   ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
   device->CopyDescriptorsSimple(1, descriptors[0].first,
                                 render_target.GetDescriptorSRV().GetHandle(),
                                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-  device->CreateUnorderedAccessView(convert.texture.Get(), nullptr, nullptr, descriptors[1].first);
+  const auto mode = static_cast<size_t>(direct_resolve.convert_mode);
+  D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc;
+  uav_desc.Format = kDirectConvertFormats[mode];
+  uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+  uav_desc.Texture2D.MipSlice = destination.level;
+  uav_desc.Texture2D.PlaneSlice = 0;
+  device->CreateUnorderedAccessView(destination.resource, nullptr, &uav_desc, descriptors[1].first);
 
   command_processor_.PushTransitionBarrier(
       render_target.GetResource(),
       render_target.SetResourceState(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  // The previous contents aren't needed, but a copy from them may still be reading.
-  command_processor_.PushTransitionBarrier(convert.texture.Get(), convert.state,
-                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
   command_list.D3DSetComputeRootSignature(direct_convert_root_signature_.Get());
+  const u32 scale_x = GetDrawResolutionScaleX();
+  const u32 scale_y = GetDrawResolutionScaleY();
   const DirectConvertConstants constants = {
-      {static_cast<i32>(direct_resolve.source.x), static_cast<i32>(direct_resolve.source.y)},
-      {direct_resolve.width, direct_resolve.height},
+      {static_cast<i32>(direct_resolve.source.x * scale_x),
+       static_cast<i32>(direct_resolve.source.y * scale_y)},
+      {destination.width * scale_x, destination.height * scale_y},
       direct_resolve.samples[0],
       direct_resolve.samples[1],
       // As the EDRAM dump stores float24 depth.
-      static_cast<u32>(!depth_float24_convert_in_pixel_shader_ && depth_float24_round_)};
+      static_cast<u32>(!depth_float24_convert_in_pixel_shader_ && depth_float24_round_),
+      0,
+      {destination.x * scale_x, destination.y * scale_y},
+      {destination.fill_x, destination.fill_y}};
   command_list.D3DSetComputeRoot32BitConstants(0, sizeof(constants) / sizeof(u32), &constants, 0);
   command_list.D3DSetComputeRootDescriptorTable(1, descriptors[0].second);
   command_list.D3DSetComputeRootDescriptorTable(2, descriptors[1].second);
   command_processor_.SetExternalPipeline(
-      convert.pipelines[key.msaa_samples != xenos::MSAASamples::k1X].Get());
+      direct_convert_[mode]
+          .pipelines[render_target.GetKey().msaa_samples != xenos::MSAASamples::k1X]
+          .Get());
   command_processor_.SubmitBarriers();
-  command_list.D3DDispatch((direct_resolve.width + 7) / 8, (direct_resolve.height + 7) / 8, 1);
+  command_list.D3DDispatch((constants.size[0] + 7) / 8, (constants.size[1] + 7) / 8, 1);
+  return true;
+}
+
+ID3D12Resource* D3D12RenderTargetCache::RunDirectConvert(const DirectResolve& direct_resolve) {
+  DirectConvert& convert = direct_convert_[static_cast<size_t>(direct_resolve.convert_mode)];
+  // The previous contents aren't needed, but a copy from them may still be reading.
+  command_processor_.PushTransitionBarrier(convert.texture.Get(), convert.state,
+                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  convert.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  // The copy to the textures does the fill.
+  if (!DispatchDirectConvert(direct_resolve, {convert.texture.Get(), 0, 0, 0, direct_resolve.width,
+                                              direct_resolve.height, 0, 0})) {
+    return nullptr;
+  }
   command_processor_.PushTransitionBarrier(convert.texture.Get(),
                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                            D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -1550,10 +1750,17 @@ bool D3D12RenderTargetCache::Resolve(IPhysicalMemory& memory, D3D12SharedMemory&
   const std::optional<DirectResolve> direct_resolve =
       PrepareDirectResolve(resolve_info, texture_cache);
   const i32 skip_memory = command_processor_.GetXenosSettings().resolve_direct_skip_memory.Get();
-  const bool write_memory =
-      resolve_info.copy_dest_extent_length &&
-      (!direct_resolve || memory_copy_required || !skip_memory ||
-       (skip_memory == 1 && !texture_cache.AreDirectResolveTargetsOnlyDependents(resolve_info)));
+  const auto needs_memory = [&] {
+    using Dependents = TextureCache::DirectResolveDependents;
+    if (!skip_memory || skip_memory == 2) {
+      return !skip_memory;
+    }
+    const Dependents dependents = texture_cache.GetOtherDirectResolveDependents(resolve_info);
+    return dependents == Dependents::kRelated ||
+           (dependents == Dependents::kUnrelated && skip_memory != 3);
+  };
+  const bool write_memory = resolve_info.copy_dest_extent_length &&
+                            (!direct_resolve || memory_copy_required || needs_memory());
 
   bool copied = false;
   if (write_memory) {
@@ -1918,8 +2125,52 @@ DXGI_FORMAT D3D12RenderTargetCache::GetDepthSRVStencilDXGIFormat(
   }
 }
 
+bool D3D12RenderTargetCache::GrowRenderTarget(RenderTarget& render_target, u32 tile_rows) {
+  auto& d3d12_rt = static_cast<D3D12RenderTarget&>(render_target);
+  const RenderTargetKey key = d3d12_rt.GetKey();
+  const u32 old_rows = d3d12_rt.GetTileRows();
+  const u32 full_rows = (GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples)
+                         << static_cast<u32>(key.msaa_samples >= xenos::MSAASamples::k2X)) /
+                        xenos::kEDRAMTileHeightSamples;
+  if (std::min(tile_rows, full_rows) <= old_rows) {
+    return true;
+  }
+  // The object stays, as pointers to it are kept in several places. The old resource goes to a
+  // temporary one.
+  std::unique_ptr<RenderTarget> created = CreateRenderTarget(key, tile_rows);
+  if (!created) {
+    REXGPU_FAIL(false, "D3D12RenderTargetCache: Failed to make render target {} taller",
+                key.GetDebugName());
+  }
+  std::unique_ptr<D3D12RenderTarget> old_storage(
+      static_cast<D3D12RenderTarget*>(created.release()));
+  d3d12_rt.SwapStorage(*old_storage);
+  InvalidateCommandListRenderTargets();
+  // Copies all that the old resource has. The ranges can't go around the end of EDRAM.
+  const u32 length_tiles =
+      std::min(old_rows * key.GetPitchTiles(), static_cast<u32>(xenos::kEDRAMTileCount));
+  // Without this, depth would be rounded to 24 bits.
+  RenderTarget* const host_depth_source =
+      key.is_depth && IsHostDepthEncodingDifferent(key.GetDepthFormat()) ? old_storage.get()
+                                                                         : nullptr;
+  const u32 end_tiles = key.base_tiles + length_tiles;
+  std::vector<Transfer> transfers;
+  transfers.emplace_back(key.base_tiles,
+                         std::min(end_tiles, static_cast<u32>(xenos::kEDRAMTileCount)),
+                         old_storage.get(), host_depth_source);
+  if (end_tiles > xenos::kEDRAMTileCount) {
+    transfers.emplace_back(0, end_tiles - xenos::kEDRAMTileCount, old_storage.get(),
+                           host_depth_source);
+  }
+  RenderTarget* const dest = &d3d12_rt;
+  PerformTransfersAndResolveClears(1, &dest, &transfers);
+  retired_render_targets_.emplace_back(command_processor_.GetCurrentSubmission(),
+                                       std::move(old_storage));
+  return true;
+}
+
 std::unique_ptr<RenderTargetCache::RenderTarget> D3D12RenderTargetCache::CreateRenderTarget(
-    RenderTargetKey key) {
+    RenderTargetKey key, u32 tile_rows) {
   REX_PROFILE_SCOPE("gpu");
   ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
 
@@ -1927,8 +2178,20 @@ std::unique_ptr<RenderTargetCache::RenderTarget> D3D12RenderTargetCache::CreateR
   resource_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
   resource_desc.Alignment = 0;
   resource_desc.Width = u64{key.GetWidth()} * GetDrawResolutionScaleX();
-  resource_desc.Height =
-      GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples) * GetDrawResolutionScaleY();
+  const u32 tile_height = xenos::kEDRAMTileHeightSamples >>
+                          static_cast<u32>(key.msaa_samples >= xenos::MSAASamples::k2X);
+  const u32 full_rows =
+      GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples) / tile_height;
+  if (command_processor_.GetD3D12Settings().fit_render_target_height.Get() &&
+      tile_rows < full_rows) {
+    // In steps, so that slightly different heights don't each need a new resource.
+    constexpr u32 kRowStep = 4;
+    tile_rows =
+        std::min((std::max(tile_rows, u32{1}) + (kRowStep - 1)) / kRowStep * kRowStep, full_rows);
+  } else {
+    tile_rows = full_rows;
+  }
+  resource_desc.Height = tile_rows * tile_height * GetDrawResolutionScaleY();
   resource_desc.DepthOrArraySize = 1;
   resource_desc.MipLevels = 1;
   if (key.is_depth) {
@@ -2054,10 +2317,11 @@ std::unique_ptr<RenderTargetCache::RenderTarget> D3D12RenderTargetCache::CreateR
   }
   device->CreateShaderResourceView(resource.Get(), &srv_desc, descriptor_srv.GetHandle());
 
-  RecordInternalPipeline(InternalPipelineType::kRenderTarget, key.key);
+  RecordInternalPipeline(InternalPipelineType::kRenderTarget,
+                         key.key | (static_cast<u64>(tile_rows) << 32));
   auto render_target = std::make_unique<D3D12RenderTarget>(
       key, resource.Get(), std::move(descriptor_draw), std::move(descriptor_load_separate),
-      std::move(descriptor_srv), std::move(descriptor_srv_stencil), resource_state);
+      std::move(descriptor_srv), std::move(descriptor_srv_stencil), resource_state, tile_rows);
   render_target->SetHostMemoryUsage(
       device->GetResourceAllocationInfo(0, 1, &resource_desc).SizeInBytes);
   return render_target;
@@ -2087,6 +2351,7 @@ void D3D12RenderTargetCache::RenderTargetReused(RenderTarget& render_target,
     command_list.D3DClearDepthStencilView(d3d12_rt.GetDescriptorDraw().GetHandle(),
                                           D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.0f,
                                           0, 0, nullptr);
+    d3d12_rt.InitializeStencil(0);
   } else {
     command_processor_.PushTransitionBarrier(
         d3d12_rt.GetResource(), d3d12_rt.SetResourceState(D3D12_RESOURCE_STATE_RENDER_TARGET),
@@ -3856,6 +4121,24 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
                         static_cast<LONG>(GetDrawResolutionScaleY());
   }
 
+  // New depth render targets start with a known stencil.
+  for (u32 i = 0; i < render_target_count; ++i) {
+    if (!render_targets[i] || !render_targets[i]->GetKey().is_depth) {
+      continue;
+    }
+    auto& depth_rt = *static_cast<D3D12RenderTarget*>(render_targets[i]);
+    if (depth_rt.IsStencilInitialized()) {
+      continue;
+    }
+    command_processor_.PushTransitionBarrier(
+        depth_rt.GetResource(), depth_rt.SetResourceState(D3D12_RESOURCE_STATE_DEPTH_WRITE),
+        D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    command_processor_.SubmitBarriers();
+    command_list.D3DClearDepthStencilView(depth_rt.GetDescriptorDraw().GetHandle(),
+                                          D3D12_CLEAR_FLAG_STENCIL, 0.0f, 0, 0, nullptr);
+    depth_rt.InitializeStencil(0);
+  }
+
   // Stores host depth for the single depth destination whose host depth source is itself.
   bool host_depth_store_set_up = false;
   for (u32 i = 0; i < render_target_count; ++i) {
@@ -4511,11 +4794,20 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
           transfer_root_parameters_set |= kTransferUsedRootParameterColorSRVBit;
         }
 
+        // The stencil was cleared to 0, so bits that are 0 in all of the source need no draw.
+        const u32 stencil_bits =
+            source_d3d12_rt.GetKey().is_depth &&
+                    command_processor_.GetD3D12Settings().skip_unused_stencil_bits.Get()
+                ? source_d3d12_rt.GetPossibleStencilBits()
+                : UINT8_MAX;
         command_processor_.SubmitBarriers();
         command_processor_.EndHostOcclusionQuery();
         for (u32 j = 0; j <= static_cast<u32>(is_stencil_bit) * 7; ++j) {
           if (is_stencil_bit) {
             u32 transfer_stencil_bit = static_cast<u32>(1) << j;
+            if (!(stencil_bits & transfer_stencil_bit)) {
+              continue;
+            }
             command_list.D3DSetGraphicsRoot32BitConstants(
                 rex::BitCount(transfer_root_parameters_used &
                               (kTransferUsedRootParameterStencilMaskConstantBit - 1)),
@@ -4525,6 +4817,10 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
           command_list.D3DDrawInstanced(transfer_vertex_count, 1, 0, 0);
         }
       }
+    }
+
+    if (dest_rt_key.is_depth) {
+      TrackStencilTransfers(dest_d3d12_rt, render_target_transfers[i]);
     }
 
     if (resolve_clear_needed) {
@@ -4550,6 +4846,8 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
             dest_d3d12_rt.GetDescriptorDraw().GetHandle(),
             D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, depth_host_clear_value,
             static_cast<UINT>(clear_value) & 0xFF, 1, &clear_rect);
+        TrackStencilClear(dest_d3d12_rt, *resolve_clear_rectangle,
+                          static_cast<u8>(clear_value & 0xFF));
       } else {
         f32 color_clear_value[4] = {};
         bool clear_via_drawing = false;
